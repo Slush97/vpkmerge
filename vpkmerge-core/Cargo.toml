@@ -30,6 +30,9 @@ quick-xml = "0.39"
 # Rust soul-container import prep reads user GLB files directly, replacing the
 # Blender-only normalization/material extraction stage for compiler source trees.
 gltf = { version = "1", features = ["names"] }
+# Per-texel skin recolor over 4096^2 albedos (skin_recolor.rs). Already in the
+# tree through morphic.
+rayon = "1"
 
 [dev-dependencies]
 # Examples only: load externally-composited PNG overlays (e.g. pngover.rs) and

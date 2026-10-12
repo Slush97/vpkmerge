@@ -160,7 +160,7 @@ pub fn hero_textures(
     })
 }
 
-fn decode_model(vpks: &[valve_pak::VPK], entry: &str) -> Result<Model> {
+pub(crate) fn decode_model(vpks: &[valve_pak::VPK], entry: &str) -> Result<Model> {
     let bytes =
         read_entry(vpks, entry).with_context(|| format!("model entry {entry} not found"))?;
     morphic::model::decode(&bytes).with_context(|| format!("decoding {entry}"))
@@ -186,7 +186,7 @@ fn renderable_triangles(model: &Model, material: &str) -> usize {
     .sum()
 }
 
-fn has_vertex_color(model: &Model, material: &str) -> bool {
+pub(crate) fn has_vertex_color(model: &Model, material: &str) -> bool {
     model.meshes.iter().any(|mesh| {
         mesh.primitives
             .iter()
@@ -272,7 +272,7 @@ pub fn texture_facts(bytes: &[u8]) -> Result<TextureFacts> {
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn rgba8(image: &Image) -> Vec<u8> {
+pub(crate) fn rgba8(image: &Image) -> Vec<u8> {
     match &image.data {
         ImageData::Rgba8(px) => px.clone(),
         ImageData::Rgba16F(px) => px

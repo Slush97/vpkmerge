@@ -118,6 +118,20 @@ enum Command {
     /// function the skin/VFX bakes use: reads no VPK, runs in milliseconds.
     TrippyPreview(TrippyPreviewCmd),
 
+    /// Find a hero's outfit zones for recoloring: every albedo the live model
+    /// samples, clustered by painted color (a garment and its shading stay one
+    /// zone) and named by color and body area. `--out-dir` writes each texture's
+    /// zone-id map and a review sheet (albedo | zones | body areas).
+    SkinZones(SkinZonesCmd),
+
+    /// Recolor a hero's outfit by zone, paint, material or body area (any mix,
+    /// all must hold) and pack the changed albedos, their painted shadow colors
+    /// and outline tints into one addon VPK. Shading is kept; skin is left alone
+    /// unless a pick names it. Selectors use the ids `skin-zones` prints;
+    /// `--picks` takes the JSON form keyed by Lab centroids, which survives
+    /// game updates.
+    SkinRecolor(SkinRecolorCmd),
+
     /// Scan pinned hero recipes for rainbow / animated-rainbow VFX support.
     RainbowScan(RainbowScanCmd),
 
@@ -1147,6 +1161,82 @@ struct TrippyVfxCmd {
 }
 
 #[derive(Args)]
+struct SkinZonesCmd {
+    /// Hero codename (e.g. `vampirebat` for Mina).
+    #[arg(long, value_name = "CODENAME")]
+    hero: String,
+
+    /// VPK to read the hero from (a skin mod, or the base pak).
+    #[arg(long, value_name = "VPK")]
+    vpk: PathBuf,
+
+    /// Base `pak01_dir.vpk` to fall back to for entries not in `--vpk`.
+    #[arg(long, value_name = "VPK")]
+    base: Option<PathBuf>,
+
+    /// Write `<texture>.zones.png` and `<texture>.sheet.png` per texture here.
+    #[arg(long, value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+
+    /// Print the zones as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct SkinRecolorCmd {
+    /// Hero codename (e.g. `vampirebat` for Mina).
+    #[arg(long, value_name = "CODENAME")]
+    hero: String,
+
+    /// VPK to read the hero from (a skin mod, or the base pak).
+    #[arg(long, value_name = "VPK")]
+    vpk: PathBuf,
+
+    /// Base `pak01_dir.vpk` to fall back to for entries not in `--vpk`.
+    #[arg(long, value_name = "VPK")]
+    base: Option<PathBuf>,
+
+    /// `SELECTOR=#rrggbb`, repeatable; later picks paint over earlier ones
+    /// where both reach. SELECTOR joins filters with `+`:
+    /// `swatch:ID`, `zone:TEXTURE:ID`, `material:STEM[,STEM]`,
+    /// `area:NAME[,NAME]` (hair, hands, feet, head, cloth, arms, legs, torso,
+    /// other). E.g. `zone:mina_upper_color_tga_1cf2c09c:4+area:hands=#88aaff`.
+    #[arg(long = "set", value_name = "SELECTOR=#RRGGBB")]
+    sets: Vec<String>,
+
+    /// JSON picks: `{"picks": [{"swatch"|"zone"|"materials"|"areas", "color",
+    /// "keepLightness", "includeSkin"}]}` or the bare array.
+    #[arg(long, value_name = "FILE")]
+    picks: Option<PathBuf>,
+
+    /// For `--set` picks: move hue and saturation only, keep every texel's L*.
+    #[arg(long)]
+    keep_lightness: bool,
+
+    /// For `--set` material/area picks: paint zones flagged as skin too.
+    #[arg(long)]
+    include_skin: bool,
+
+    /// Leave `g_vSolidOutlineTint` alone.
+    #[arg(long)]
+    keep_outline: bool,
+
+    /// Pack the recolor into this addon VPK.
+    #[arg(long = "encode-vpk", value_name = "OUT_dir.vpk")]
+    encode_vpk: Option<PathBuf>,
+
+    /// Write `<texture>.after.png` per recolored albedo here.
+    #[arg(long, value_name = "DIR")]
+    preview_dir: Option<PathBuf>,
+
+    /// Print the report as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct TrippyPreviewCmd {
     /// Procedural style: confetti, liquid, moire, kaleido, holo, glitch, thermal,
     /// gradient, camo, carbon, galaxy, halftone, lava, or vaporwave.
@@ -1910,6 +2000,8 @@ fn main() -> Result<()> {
         Some(Command::TrippySkin(args)) => run_trippy_skin(&args),
         Some(Command::TrippyVfx(args)) => run_trippy_vfx(&args),
         Some(Command::TrippyPreview(args)) => run_trippy_preview(&args),
+        Some(Command::SkinZones(args)) => run_skin_zones(&args),
+        Some(Command::SkinRecolor(args)) => run_skin_recolor(&args),
         Some(Command::RainbowScan(args)) => run_rainbow_scan(&args),
         Some(Command::RecolorQa(args)) => run_recolor_qa(&args),
         Some(Command::VdataCheck(args)) => run_vdata_check(&args),
@@ -4567,6 +4659,239 @@ fn run_prism(args: &PrismCmd) -> Result<()> {
         report.codename,
     );
     Ok(())
+}
+
+fn run_skin_zones(args: &SkinZonesCmd) -> Result<()> {
+    let mut zones = vpkmerge_core::hero_skin_zones(&args.vpk, args.base.as_deref(), &args.hero)
+        .with_context(|| format!("finding outfit zones for {}", args.hero))?;
+    if let Some(dir) = &args.out_dir {
+        vpkmerge_core::write_zone_maps(&mut zones, dir)?;
+    }
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&zones).context("serializing JSON")?
+        );
+        return Ok(());
+    }
+
+    println!("{} ({})", zones.codename, zones.model_entry);
+    println!("\n  palette (paints linked across textures):");
+    for s in &zones.palette {
+        println!(
+            "    {:>2}  {}  {:5.1}%  {} zone(s)  {}{}",
+            s.id,
+            s.hex,
+            s.share * 100.0,
+            s.members.len(),
+            s.name,
+            if s.skin { "  (locked: skin)" } else { "" },
+        );
+    }
+    for t in &zones.textures {
+        let stem = |path: &str| {
+            path.rsplit('/')
+                .next()
+                .unwrap_or(path)
+                .split('.')
+                .next()
+                .unwrap_or(path)
+                .to_owned()
+        };
+        let materials: Vec<String> = t.materials.iter().map(|m| stem(&m.material)).collect();
+        let mut notes = Vec::new();
+        if t.weapon {
+            notes.push("weapon");
+        }
+        if t.flat {
+            notes.push("flat");
+        }
+        if t.materials.iter().any(|m| m.vertex_color) {
+            notes.push("vertex color");
+        }
+        if t.materials.iter().any(|m| m.additive) {
+            notes.push("additive");
+        }
+        if t.materials.iter().any(|m| m.shadow_color.is_some()) {
+            notes.push("painted shadow color");
+        }
+        println!(
+            "\n  {}  {}x{}  {:.0}% used  [{}]{}",
+            stem(&t.entry),
+            t.width,
+            t.height,
+            t.used * 100.0,
+            materials.join(", "),
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("  ({})", notes.join(", "))
+            },
+        );
+        for z in &t.zones {
+            println!(
+                "    {:>2}  {}  {:5.1}%  L {:>3.0}-{:<3.0}  {}{}",
+                z.id,
+                z.hex,
+                z.share * 100.0,
+                z.lightness[0],
+                z.lightness[1],
+                z.name,
+                if z.skin { "  (locked: skin)" } else { "" },
+            );
+        }
+        if let Some(sheet) = &t.sheet_png {
+            println!("    sheet: {}", sheet.display());
+        }
+    }
+    for entry in &zones.missing {
+        println!("\n  missing from the pak: {entry}");
+    }
+    for entry in &zones.unsampled {
+        println!("\n  sampled by no rendered triangle: {entry}");
+    }
+    Ok(())
+}
+
+fn run_skin_recolor(args: &SkinRecolorCmd) -> Result<()> {
+    anyhow::ensure!(
+        args.encode_vpk.is_some() || args.preview_dir.is_some(),
+        "nothing to write: pass --encode-vpk and/or --preview-dir"
+    );
+    let zones = vpkmerge_core::hero_skin_zones(&args.vpk, args.base.as_deref(), &args.hero)
+        .with_context(|| format!("finding outfit zones for {}", args.hero))?;
+
+    let mut picks = Vec::new();
+    if let Some(path) = &args.picks {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let list = value.get("picks").cloned().unwrap_or(value);
+        let parsed: Vec<vpkmerge_core::SkinPick> = serde_json::from_value(list)
+            .with_context(|| format!("reading picks from {}", path.display()))?;
+        picks.extend(parsed);
+    }
+    for set in &args.sets {
+        let mut pick = parse_skin_selector(&zones, set).with_context(|| format!("--set {set}"))?;
+        pick.keep_lightness = args.keep_lightness;
+        pick.include_skin = args.include_skin;
+        picks.push(pick);
+    }
+    anyhow::ensure!(!picks.is_empty(), "no picks: pass --set or --picks");
+
+    let report = vpkmerge_core::recolor_skin(
+        &args.vpk,
+        args.base.as_deref(),
+        &zones,
+        &picks,
+        &vpkmerge_core::SkinRecolorOptions {
+            encode_vpk: args.encode_vpk.clone(),
+            preview_dir: args.preview_dir.clone(),
+            keep_outline: args.keep_outline,
+        },
+    )
+    .with_context(|| format!("recoloring {}", args.hero))?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).context("serializing JSON")?
+        );
+        return Ok(());
+    }
+    for t in &report.textures {
+        println!("{}: {:.1}% of texels moved", t.entry, t.changed * 100.0);
+        if let Some(png) = &t.preview_png {
+            println!("  preview: {}", png.display());
+        }
+    }
+    for (label, list) in [
+        ("shadow color", &report.shadow_textures),
+        ("shadow constant", &report.shadow_constants),
+        ("outline tint", &report.outlines),
+    ] {
+        for entry in list {
+            println!("{label}: {entry}");
+        }
+    }
+    for note in &report.stale {
+        eprintln!("  warning: {note}");
+    }
+    for note in &report.skipped {
+        eprintln!("  warning: skipped {note}");
+    }
+    for material in &report.vertex_color {
+        eprintln!("  note: {material} also takes color from baked vertex colors, left as is");
+    }
+    if let Some(out) = &args.encode_vpk {
+        println!("wrote {}: {} entries", out.display(), report.entries);
+    }
+    Ok(())
+}
+
+/// `swatch:ID`, `zone:TEXTURE:ID`, `material:A[,B]`, `area:A[,B]` joined by `+`,
+/// then `=#rrggbb`. Ids are this run's `skin-zones` ids, turned into the Lab keys
+/// the bake matches by.
+fn parse_skin_selector(
+    zones: &vpkmerge_core::SkinZones,
+    text: &str,
+) -> Result<vpkmerge_core::SkinPick> {
+    let (selector, color) = text.rsplit_once('=').context("expected SELECTOR=#rrggbb")?;
+    let mut pick = vpkmerge_core::SkinPick {
+        color: color.to_owned(),
+        ..Default::default()
+    };
+    for part in selector.split('+') {
+        let (kind, rest) = part
+            .split_once(':')
+            .with_context(|| format!("{part:?} is not KIND:VALUE"))?;
+        match kind {
+            "swatch" => {
+                let id: usize = rest
+                    .parse()
+                    .with_context(|| format!("swatch id {rest:?}"))?;
+                let swatch = zones.palette.get(id).with_context(|| {
+                    format!("no swatch {id} (palette has {})", zones.palette.len())
+                })?;
+                pick.swatch = Some(swatch.lab);
+            }
+            "zone" => {
+                let (texture, id) = rest.rsplit_once(':').context("zone wants TEXTURE:ID")?;
+                let id: usize = id.parse().with_context(|| format!("zone id {id:?}"))?;
+                let t = zones
+                    .textures
+                    .iter()
+                    .find(|t| {
+                        t.entry.eq_ignore_ascii_case(texture)
+                            || t.entry
+                                .rsplit('/')
+                                .next()
+                                .is_some_and(|f| f.split('.').next() == Some(texture))
+                    })
+                    .with_context(|| format!("{texture} is not one of the hero's textures"))?;
+                let zone = t
+                    .zones
+                    .get(id)
+                    .with_context(|| format!("{texture} has {} zones", t.zones.len()))?;
+                pick.zone = Some(vpkmerge_core::ZoneKey {
+                    texture: t.entry.clone(),
+                    lab: zone.lab,
+                });
+            }
+            "material" => pick.materials.extend(rest.split(',').map(str::to_owned)),
+            "area" => {
+                for name in rest.split(',') {
+                    let area: vpkmerge_core::BodyArea =
+                        serde_json::from_value(serde_json::Value::String(name.to_owned()))
+                            .with_context(|| format!("{name:?} is not a body area"))?;
+                    pick.areas.push(area);
+                }
+            }
+            other => anyhow::bail!("unknown selector {other:?}"),
+        }
+    }
+    Ok(pick)
 }
 
 fn run_trippy_preview(args: &TrippyPreviewCmd) -> Result<()> {

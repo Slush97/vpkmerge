@@ -629,6 +629,32 @@ bleed reads as came. It bakes the masks in-process via the same
 `morphic::model::{segments, mask_png}` the CLI uses (`--png` previews, second
 positional arg bakes the addon VPK).
 
+### Outfit zones and per-garment recolor (`skin-zones`, `skin-recolor`)
+
+`vpkmerge_core::skin_zones::hero_skin_zones(vpk, base, codename)` splits every albedo the
+live model samples into painted color zones, with no masks: k-means on
+`[0.4 L*, 50 a*/(L*+16), 50 b*/(L*+16)]` (that chromaticity is constant under shading, so
+a garment and its shadows stay one zone), close clusters merged, each zone named by color
+and the body area its skin bones say (`"dark red · hands"` = Mina's gloves) with a skin
+flag. `palette` links one paint across textures (Bebop's red); near-neutral zones (black,
+grey, white) only link on the same body area, or one pick repaints Mina's pupils with her
+stockings. Saved picks key on the zone's Lab centroid, not its id, so they survive
+re-zoning after an update. `vpkmerge skin-zones --hero CODENAME --vpk <VPK> [--base <VPK>]
+[--json] [--out-dir DIR]` (`--out-dir` writes zone/area id maps, an RGB-only albedo and a
+review sheet per texture).
+
+`vpkmerge_core::skin_recolor::recolor_skin` bakes picks (any mix of swatch / zone /
+materials / areas, all must hold; skin untouched unless named or `include_skin`) into an
+addon: per texel, fuzzy membership in the selected zones, chromaticity set to the target,
+L*+16 scaled so the dominant zone lands on the target (shading ratios kept), picks
+layered in order. The material's painted NPR shadow map, its 1x1 shadow constant and
+`g_vSolidOutlineTint` follow as tints (own lightness, new hue). `vpkmerge skin-recolor
+--hero CODENAME --vpk <VPK> (--set SELECTOR=#rrggbb | --picks FILE) [--keep-lightness]
+[--include-skin] [--keep-outline] (--encode-vpk OUT | --preview-dir DIR)`. Grimoire's
+Body + Gun > Colors panel drives both. Live test: `tests/skin_recolor_live.rs`. Design,
+behavior and next steps: [docs/skin-zones-design.md](docs/skin-zones-design.md). In-game
+check pending.
+
 ## Animation clip discovery (`model clips`)
 
 Read-only companion to `model export`'s `--pose`/`--clip`: lists the animation

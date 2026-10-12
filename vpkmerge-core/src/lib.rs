@@ -89,6 +89,17 @@ pub use texture_map::{
     MaterialTextures, RegionMapOptions, RegionMask, TextureFacts, TextureRegion, TextureRegionMap,
 };
 
+pub mod skin_zones;
+pub use skin_zones::{
+    hero_skin_zones, write_zone_maps, AreaShare, BodyArea, SkinZones, Swatch, Zone, ZoneMaterial,
+    ZoneRef, ZoneTexture,
+};
+
+pub mod skin_recolor;
+pub use skin_recolor::{
+    recolor_skin, RecoloredTexture, SkinPick, SkinRecolorOptions, SkinRecolorReport, ZoneKey,
+};
+
 pub mod mp3;
 pub use mp3::{apply_mp3_gain, prepare_swap_audio, trim_mp3};
 

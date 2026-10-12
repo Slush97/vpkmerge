@@ -9,14 +9,14 @@
 //! `CNmParameterizedClipSelectorNode` (the trooper flinch recipe, but keyed on
 //! aim: `random_seed` is not re-rolled per emote in game, so a random pick
 //! always lands on the same clip). New resource refs also get a RERL precache
-//! entry (id = MurmurHash64B of the path, seed 0xEDABCDEF). Clip skeletons were
-//! checked to match each graph's.
+//! entry (`morphic::resource::resource_id`). Clip skeletons were checked to
+//! match each graph's.
 //!
 //! Usage: cargo run --release -p vpkmerge-core --example emote_rewire -- <pak01_dir.vpk> <out_dir.vpk>
 
 use anyhow::{bail, Context, Result};
 use morphic::kv3::{Seg, Value};
-use morphic::resource::Resource;
+use morphic::resource::{read_rerl, resource_id, write_rerl, Resource};
 
 const POOLS: &[(&str, &[&str])] = &[
     (
@@ -78,75 +78,6 @@ fn pitch_layout(pool_len: usize) -> Result<(Vec<usize>, Vec<u64>)> {
         5 => (vec![4, 2, 0, 1, 3], vec![45, 30, 30, 30, 45]),
         n => bail!("pool of {n} clips has no pitch layout"),
     })
-}
-
-fn murmur64b(data: &[u8], seed: u64) -> u64 {
-    const M: u32 = 0x5bd1_e995;
-    let mix = |k: u32| {
-        let k = k.wrapping_mul(M);
-        (k ^ (k >> 24)).wrapping_mul(M)
-    };
-    let word = |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-    #[allow(clippy::cast_possible_truncation)]
-    let (mut h1, mut h2) = ((seed as u32) ^ data.len() as u32, (seed >> 32) as u32);
-    let mut rest = data;
-    while rest.len() >= 8 {
-        h1 = h1.wrapping_mul(M) ^ mix(word(&rest[..4]));
-        h2 = h2.wrapping_mul(M) ^ mix(word(&rest[4..8]));
-        rest = &rest[8..];
-    }
-    if rest.len() >= 4 {
-        h1 = h1.wrapping_mul(M) ^ mix(word(&rest[..4]));
-        rest = &rest[4..];
-    }
-    if !rest.is_empty() {
-        for (i, b) in rest.iter().enumerate() {
-            h2 ^= u32::from(*b) << (8 * i);
-        }
-        h2 = h2.wrapping_mul(M);
-    }
-    h1 = (h1 ^ (h2 >> 18)).wrapping_mul(M);
-    h2 = (h2 ^ (h1 >> 22)).wrapping_mul(M);
-    h1 = (h1 ^ (h2 >> 17)).wrapping_mul(M);
-    h2 = (h2 ^ (h1 >> 19)).wrapping_mul(M);
-    (u64::from(h1) << 32) | u64::from(h2)
-}
-
-fn resource_id(path: &str) -> u64 {
-    murmur64b(path.as_bytes(), 0xEDAB_CDEF)
-}
-
-fn u32_at(b: &[u8], o: usize) -> usize {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize
-}
-
-fn read_rerl(block: &[u8]) -> Vec<(u64, String)> {
-    let entries = u32_at(block, 0);
-    (0..u32_at(block, 4))
-        .map(|i| {
-            let e = entries + i * 16;
-            let id = u64::from_le_bytes(block[e..e + 8].try_into().unwrap());
-            let s = e + 8 + u32_at(block, e + 8);
-            let end = s + block[s..].iter().position(|&c| c == 0).unwrap();
-            (id, String::from_utf8_lossy(&block[s..end]).into_owned())
-        })
-        .collect()
-}
-
-fn write_rerl(refs: &[(u64, String)]) -> Vec<u8> {
-    const ENTRIES_AT: usize = 16;
-    let mut out = vec![0u8; ENTRIES_AT + refs.len() * 16];
-    out[0..4].copy_from_slice(&u32::try_from(ENTRIES_AT).unwrap().to_le_bytes());
-    out[4..8].copy_from_slice(&u32::try_from(refs.len()).unwrap().to_le_bytes());
-    for (i, (id, name)) in refs.iter().enumerate() {
-        let e = ENTRIES_AT + i * 16;
-        out[e..e + 8].copy_from_slice(&id.to_le_bytes());
-        let rel = u32::try_from(out.len() - (e + 8)).unwrap();
-        out[e + 8..e + 12].copy_from_slice(&rel.to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-    }
-    out
 }
 
 fn int(v: Option<&Value>) -> Option<i64> {
@@ -352,7 +283,7 @@ fn rewire(
         .iter()
         .position(|b| &b.kind == b"RERL")
         .context("no RERL")?;
-    let mut refs = read_rerl(r.get_block_by_index(rerl_idx).context("RERL bytes")?);
+    let mut refs = read_rerl(r.get_block_by_index(rerl_idx).context("RERL bytes")?)?;
     for (old, new) in &rerl_edit {
         let entry = (resource_id(new), new.clone());
         match old {
@@ -370,6 +301,7 @@ fn rewire(
             None => refs.push(entry),
         }
     }
+    refs.sort_by(|a, b| a.1.cmp(&b.1));
     let out = r.rebuild_with_block(rerl_idx, &write_rerl(&refs))?;
     verify(&out, variant, pool, &doc)?;
     Ok(out)
@@ -433,14 +365,7 @@ fn verify(out: &[u8], variant: &str, pool: &[&str], before: &Value) -> Result<()
             "{variant}: node {i} changed unexpectedly"
         );
     }
-    let refs = read_rerl(
-        Resource::parse(out)?
-            .blocks()
-            .iter()
-            .position(|b| &b.kind == b"RERL")
-            .and_then(|i| Resource::parse(out).ok()?.get_block_by_index(i))
-            .context("RERL")?,
-    );
+    let refs = read_rerl(Resource::parse(out)?.find_block(*b"RERL").context("RERL")?)?;
     for r in res {
         let name = r.as_str().context("res")?;
         anyhow::ensure!(

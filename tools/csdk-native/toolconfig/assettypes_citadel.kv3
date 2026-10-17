@@ -1,0 +1,163 @@
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+// Deadlock asset types the CS2 donor's assettypes_common.txt lacks, copied
+// verbatim (CRLF stripped) from CSDK 12's
+// ~/csdk12/Reduced_CSDK_12/game/bin/assettypes_common.txt (same as bin_tools/):
+//   response_rules 1180-1196, vrr_template_asset 1197-1205,
+//   animgraph2_skeleton 1239-1254, animgraph2_clip 1255-1271,
+//   animgraph2_graph 1272-1288, animgraph2_ikrig 1289-1305,
+//   pulse_graph 1306-1321, typescript 1322-1342, vgcxdata 1351-1368.
+// patch_toolconfig.py inserts each block into the staged assettypes object when
+// no block with its m_Ext is there yet.
+{
+	assettypes =
+	{
+		response_rules = 
+		{
+			_class = "CResourceAssetTypeInfo"
+			m_FriendlyName = "Response Rules"
+			m_Ext = "vrr"
+			m_IconLg = "game:tools/images/assettypes/response_rules_lg.png"
+			m_IconSm = "game:tools/images/assettypes/response_rules_sm.png"
+			m_CompilerIdentifier = "CompileResponseRules"
+			m_Blocks = 
+			[
+				{
+					m_BlockID = "DATA"
+					m_Encoding = "RESOURCE_ENCODING_KV3"
+				},
+			]	
+			m_bPresentInGameTree = true
+		}
+		vrr_template_asset = 
+		{
+			_class = "CSimpleAssetTypeInfo"
+			m_FriendlyName = "Response Rules Template"
+			m_Ext = "vrr_template"
+			m_bContentFileIsText = true
+			m_IconLg = "game:tools/images/assettypes/response_template_lg.png"
+			m_IconSm = "game:tools/images/assettypes/response_template_lg.png"
+		}
+        animgraph2_skeleton = 
+		{
+			_class = "CResourceAssetTypeInfo"
+			m_FriendlyName = "Animation 2 Skeleton"
+			m_Ext = "vnmskel"
+			m_CompilerIdentifier = "CompileNmSkeleton"
+			m_IconLg = "game:tools/images/animation/vnmskel_lg.png"
+			m_IconSm = "game:tools/images/animation/vnmskel_sm.png"
+			m_Blocks = 
+			[
+				{
+					m_BlockID = "DATA"
+					m_Encoding = "RESOURCE_ENCODING_KV3"
+				},
+			]			
+		}
+		animgraph2_clip = 
+		{
+			_class = "CResourceAssetTypeInfo"
+			m_FriendlyName = "Animation 2 Clip"
+			m_Ext = "vnmclip"
+			m_CompilerIdentifier = "CompileNmClip"
+			m_CompileDependsOnResourceTypes = [ "vnmskel" ]
+			m_IconLg = "game:tools/images/animation/vnmclip_lg.png"
+			m_IconSm = "game:tools/images/animation/vnmclip_sm.png"
+			m_Blocks = 
+			[
+				{
+					m_BlockID = "DATA"
+					m_Encoding = "RESOURCE_ENCODING_KV3"
+				},
+			]			
+		}
+		animgraph2_graph = 
+		{
+			_class = "CResourceAssetTypeInfo"
+			m_FriendlyName = "Animation 2 Graph"
+			m_Ext = "vnmgraph"
+			m_CompilerIdentifier = "CompileNmGraph"
+			m_CompileDependsOnResourceTypes = [ "vnmskel" ]
+			m_IconLg = "game:tools/images/animation/vnmgraph_lg.png"
+			m_IconSm = "game:tools/images/animation/vnmgraph_sm.png"
+			m_Blocks = 
+			[
+				{
+					m_BlockID = "DATA"
+					m_Encoding = "RESOURCE_ENCODING_KV3"
+				},
+			]			
+		}
+		animgraph2_ikrig = 
+		{
+			_class = "CResourceAssetTypeInfo"
+			m_FriendlyName = "Animation 2 IKRig"
+			m_Ext = "vnmikrig"
+			m_CompilerIdentifier = "CompileNmIKRig"
+			m_CompileDependsOnResourceTypes = [ "vnmskel" ]
+			m_IconLg = "game:tools/images/animation/vnmikrig_lg.png"
+			m_IconSm = "game:tools/images/animation/vnmikrig_sm.png"
+			m_Blocks = 
+			[
+				{
+					m_BlockID = "DATA"
+					m_Encoding = "RESOURCE_ENCODING_KV3"
+				},
+			]			
+		}
+		pulse_graph = 
+		{
+			_class = "CResourceAssetTypeInfo"
+			m_FriendlyName = "Pulse Graph"
+			m_Ext = "vpulse"
+			m_CompilerIdentifier = "CompileKV3"	
+			m_IconLg = "game:tools/images/assettypes/vpulse_lg.png"
+			m_IconSm = "game:tools/images/assettypes/vpulse_sm.png"
+			m_Blocks = 
+			[
+				{
+					m_BlockID = "DATA"
+					m_Encoding = "RESOURCE_ENCODING_KV3"
+				},
+			]			
+		}
+		typescript = 
+		{
+			_class = "CResourceAssetTypeInfo"
+			m_FriendlyName = "TypeScript"
+			m_Ext = "vts"
+			m_IconLg = "game:tools/images/assettypes/typescript_lg.png"
+			m_IconSm = "game:tools/images/assettypes/typescript_sm.png"
+			m_AdditionalExtensions = 
+			[
+				"ts",
+			]
+			m_CompilerIdentifier = "CompileJavaScript"
+			m_bContentFileIsText = true
+			m_Blocks = 
+			[
+				{
+					m_BlockID = "DATA"
+					m_Encoding = "RESOURCE_ENCODING_TEXT"
+				},
+			]
+		}
+		vgcxdata = 
+		{
+			_class = "CResourceAssetTypeInfo"
+			m_FriendlyName = "GC Exportable Data"
+			m_Ext = "vgcxdata"
+			m_CompilerIdentifier = "CompileGcExportableExternalData"
+			m_LimitToMods = 
+			[
+				"csgo",
+			]
+			m_Blocks = 
+			[
+				{
+					m_BlockID = "DATA"
+					m_Encoding = "RESOURCE_ENCODING_KV3"
+				},
+			]			
+		}
+	}
+}

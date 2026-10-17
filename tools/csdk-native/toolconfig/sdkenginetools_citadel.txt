@@ -1,0 +1,5 @@
+# m_EngineTools entries (by m_Name) that patch_toolconfig.py opens to citadel by
+# adding it to their m_LimitToMods in the staged sdkenginetools.txt.
+# Left alone on purpose: cs2_workshop_manager and cs2_item_editor are CS2-only,
+# workshopmanager is dota/hlvr, and pet / animgraph_editor only exclude csgo.
+postprocessingeditor

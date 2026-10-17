@@ -1,0 +1,15 @@
+Provenance for tools/csdk-native/bench/. volumetric_test.vmap is staged to
+<stage>/content/citadel_addons/particle_bench/template/, where particle_bench.py reads it.
+
+volumetric_test.vmap
+  CSDK 12's volumetric_test box room converted from binary DMX to keyvalues2 text, so
+  particle_bench.py can splice emitters into it with regexes.
+  source:    ~/csdk12/Reduced_CSDK_12/content/citadel/maps/volumetric_test.vmap
+             (dmx encoding binary 9 format vmap 40, 84914 bytes)
+             ea72e703d942178efd63a8db477e74c36feb37980afad796f7f00f16b3feea09
+  this file: dmx encoding keyvalues2 4 format vmap 40, 127744 bytes
+             7ac4c03b8bdb8f566a9279ba20b445acb0c88226b0b63c1ab8915f566cda15ea
+  Copied byte for byte from the live stage's hand-placed
+  /mnt/storage/csdk-native/content/citadel_addons/particle_bench/template/volumetric_test.vmap
+  (converted 2026-10-16; the conversion command was not recorded). Not regenerated here:
+  converting again needs dmxconvert, which exits 255 under Proton.

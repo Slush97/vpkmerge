@@ -1,0 +1,105 @@
+Provenance for tools/csdk-native/fgd/. Every *.fgd here is staged to
+<stage>/game/citadel/. Written by ../fetch_fgd.sh: rerun it instead of editing.
+
+server.fgd
+  Deadlock's server entity classes as dumped by DumpSource2
+  (https://github.com/ValveResourceFormat/DumpSource2), committed per game build to
+  https://github.com/SteamTracking/GameTracking-Deadlock at DumpSource2/entities/server.fgd.
+  commit:      9b616d3093a7f3e25e852ec93c9b818c5d2c94ed
+  commit date: 2026-10-16T21:01:56Z
+  build:       6790 (first field of the commit subject)
+  fetched:     2026-10-17T06:16:32Z
+  classes:     1263
+  138ba89cdba889d7f5ac91b247d720bddc8372769aa5e3a301ecfe1fdddff03e  server.fgd
+
+models_gamedata.fgd, postprocessing.fgd
+  Byte-identical (CRLF) copies of CSDK 12's ~/csdk12/Reduced_CSDK_12/game/citadel/
+  files, the same bytes the live stage had hand-placed in
+  /mnt/storage/csdk-native/game/citadel/. Not fetched: copy again by hand if they change.
+  d548a45c5ddcf58b5858040b5b4d7b63542251a7555428bc1f58f320849387a3  models_gamedata.fgd
+  9803b539a2f06c850eabdb73248d7cf0967de7b1d3a8bd68083ee931e918d61b  postprocessing.fgd
+
+citadel.fgd
+  The live stage's hand-placed 5-line stub: includes base, lights, lights2,
+  markup_volumes and postprocessing (stage.sh supplies the core FGDs from the CS2
+  donor), not server.fgd. Takes the place of CSDK 12's own 114 KB citadel.fgd.
+  server.fgd is staged to <stage>/game/citadel/ for reference only: with
+  @include "server.fgd" in citadel.fgd, RC fails with "Failed to load FGD file
+  'citadel.fgd'", which fits the tool FGD loader's duplicate-class error
+  ("Use @OverrideClass to add keys to an existing class").
+
+Classes server.fgd shares with other FGDs
+  Compared case-insensitively against the donor core FGDs in /mnt/storage/cs2-tools/game/core
+  (staged to <stage>/game/core/) and the CSDK 12 copies above. citadel.fgd loads base,
+  lights (which includes lights_base), lights2, markup_volumes and postprocessing, so
+  including server.fgd defines the classes listed under those files twice. Using
+  server.fgd needs a filtered copy that drops those classes or turns them into
+  @OverrideClass; this list is the input for that filter. Every entity class in
+  server.fgd is @PointClass (the rest are @BaseClass, none @SolidClass), so its brush
+  entities (trigger_*, func_*) would show up as point entities in Hammer.
+
+  core/ai_basenpc.fgd (16)
+    ai_changehintgroup ai_relationship ai_script_conditions ai_speechfilter ai_volumetric_event
+    ai_volumetric_event_sensor info_hint info_node info_node_air info_node_air_hint info_node_hint
+    info_npc_spawn_destination logic_choreographed_scene logic_scene_list_manager npc_maker
+    npc_template_maker
+  core/ai_defaultnpc.fgd (1)
+    scripted_sequence
+  core/base.fgd (220)
+    ambient_generic cable_dynamic color_correction color_correction_volume commentary_auto
+    env_beam env_beverage env_credits env_decal env_entity_igniter env_entity_maker env_explosion
+    env_fade env_fog_controller env_instructor_hint env_instructor_vr_hint env_laser env_message
+    env_physexplosion env_physimpact env_shake env_sky env_soundscape env_soundscape_proxy
+    env_soundscape_triggerable env_spark env_splash env_sprite env_sprite_oriented env_tilt
+    env_tonemap_controller env_viewpunch env_volumetric_fog_controller env_volumetric_fog_volume
+    env_wind filter_activator_attribute_int filter_activator_class filter_activator_context
+    filter_activator_mass_greater filter_activator_model filter_activator_name filter_damage_type
+    filter_enemy filter_los filter_modifier filter_multi filter_proximity fog_volume func_breakable
+    func_brush func_button func_clip_interaction_layer func_door func_door_rotating func_fish_pool
+    func_guntarget func_illusionary func_movelinear func_physbox func_physical_button
+    func_platrot func_precipitation func_precipitation_blocker func_rotating func_rot_button
+    func_shatterglass func_tanktrain func_timescale func_trackautochange func_trackchange
+    func_tracktrain func_traincontrols func_useableladder func_wall func_wall_toggle
+    game_gib_manager game_player_equip game_ragdoll_manager game_text game_zone_player
+    info_constraint_anchor info_ladder_dismount info_landmark info_null info_particle_system
+    info_particle_target info_player_start info_spawngroup_landmark info_spawngroup_load_unload
+    info_target info_target_instructor_hint info_target_server_only info_teleport_destination
+    info_visibility_box info_world_layer keyframe_rope keyframe_track light_dynamic
+    logic_active_autosave logic_activityevent logic_auto logic_autosave logic_branch
+    logic_branch_listener logic_case logic_collision_pair logic_compare logic_gamestate_report
+    logic_lineto logic_measure_movement logic_navigation logic_npc_counter_aabb
+    logic_npc_counter_obb logic_npc_counter_radius logic_playerproxy logic_relay logic_script
+    logic_timer math_colorblend math_counter math_remap momentary_rot_button move_rope path_corner
+    path_particle_rope path_particle_rope_clientside path_simple path_track phys_ballsocket
+    phys_constraint phys_genericconstraint phys_hinge phys_hinge_local phys_keepupright
+    phys_lengthconstraint phys_magnet phys_motor phys_pulleyconstraint phys_ragdollconstraint
+    phys_ragdollmagnet phys_slideconstraint phys_splineconstraint phys_spring phys_thruster
+    phys_torque point_anglesensor point_angularvelocitysensor point_broadcastclientcommand
+    point_camera point_camera_vertical_fov point_clientcommand point_clientui_dialog
+    point_clientui_world_panel point_clientui_world_text_panel point_commentary_node
+    point_enable_motion_fixup point_entity_finder point_hurt point_instructor_event
+    point_message point_nav_walkable point_orient point_proximity_sensor point_servercommand
+    point_soundevent point_teleport point_template point_value_remapper point_velocitysensor
+    point_worldtext prop_dynamic prop_dynamic_ornament prop_dynamic_override prop_physics
+    prop_physics_override prop_ragdoll sky_camera snd_event_alignedbox snd_event_box_helper
+    snd_event_cone snd_event_orientedbox snd_event_oriented_boxes snd_event_param
+    snd_event_path_corner snd_event_point snd_event_sphere snd_opvar_set snd_opvar_set_aabb
+    snd_opvar_set_auto_room snd_opvar_set_dome snd_opvar_set_obb snd_opvar_set_path_corner
+    snd_opvar_set_point snd_opvar_set_wind_obb snd_sound_area_obb snd_sound_area_sphere
+    snd_soundscape snd_soundscape_proxy snd_soundscape_triggerable snd_stack_save tanktrain_ai
+    tanktrain_aitarget Trigger trigger_autosave trigger_changelevel trigger_gravity trigger_hurt
+    trigger_impact trigger_look trigger_multiple trigger_once trigger_proximity trigger_push
+    trigger_remove trigger_serverragdoll trigger_snd_sos_opvar trigger_soundscape trigger_teleport
+    trigger_tonemap trigger_transition
+  core/lights2.fgd (3)
+    light_barn light_omni2 light_rect
+  core/lights_base.fgd (1)
+    light_environment
+  core/lights.fgd (3)
+    env_combined_light_probe_volume env_cubemap env_light_probe_volume
+  core/markup_volumes.fgd (4)
+    func_nav_markup markup_volume markup_volume_tagged markup_volume_with_ref
+  core/postprocessing.fgd (1)
+    post_processing_volume
+  citadel/postprocessing.fgd (1)
+    post_processing_volume

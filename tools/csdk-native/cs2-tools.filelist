@@ -1,0 +1,3 @@
+regex:^game/bin/win64/
+regex:^game/bin/[^/]+\.txt$
+regex:^game/core/[^/]+\.(fgd|bin)$

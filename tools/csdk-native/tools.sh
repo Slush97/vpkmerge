@@ -36,6 +36,23 @@ fi
 [ "${CSDK_LAN_ONLY:-0}" = 1 ] && extra+=(-ip 127.0.0.1 +sv_lan 1)
 [ -n "${VCON_PORT:-}" ] && extra+=(-vconport "$VCON_PORT")
 
+# Wine only watches content subdirectories created after the engine starts
+# watching, so once the asset system is up, rebuild the -addon tree (rearm_watch.py)
+# or edits inside it never reach the engine. CSDK_REARM=0 skips it.
+addon='' prev=''
+for a in "$@"; do [ "$prev" = -addon ] && addon=$a; prev=$a; done
+if [ -n "$addon" ] && [ -d "$STAGE/content/citadel_addons/$addon" ] && [ "${CSDK_REARM:-1}" = 1 ]; then
+  log="$STAGE/game/citadel/console.log" start=$(date +%s)
+  (
+    for _ in $(seq 1 300); do
+      if [ -f "$log" ] && [ "$(stat -c %Y "$log")" -ge "$start" ] && grep -aq "AssetSystem initialized" "$log"; then
+        exec python3 "$HERE/rearm_watch.py" --prefix "$PREFIX/pfx" "$STAGE/content/citadel_addons/$addon"
+      fi
+      sleep 1
+    done
+  ) &
+fi
+
 B="$STAGE/game/bin/win64"
 mkdir -p "$PREFIX"
 cd "$B"

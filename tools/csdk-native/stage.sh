@@ -126,6 +126,15 @@ for f in "$TOOLS"/../../core/*.fgd; do put "$f" "$STAGE/game/core/$(basename "$f
 # Deadlock's FGDs (fetch_fgd.sh) and the particle bench's map template.
 for f in "$HERE"/fgd/*.fgd; do put "$f" "$C/$(basename "$f")"; done
 put "$HERE/bench/volumetric_test.vmap" "$STAGE/content/citadel_addons/particle_bench/template/volumetric_test.vmap"
+# Shader default inputs (materials/default/*.tga, ...): a material compile reads
+# every input its shader falls back to, and retail ships only compiled copies.
+# CSDK 12 is the only known source.
+DEFAULTS=${CSDK_DEFAULT_MATERIALS:-$HOME/csdk12/Reduced_CSDK_12/content/citadel/materials/default}
+if [ -d "$DEFAULTS" ]; then
+  put_tree "$DEFAULTS" "$STAGE/content/citadel/materials/default"
+else
+  echo "warning: no shader default textures at $DEFAULTS, material compiles will fail (set CSDK_DEFAULT_MATERIALS)" >&2
+fi
 
 # The tools-mode asset system opens every .vpk under the Game paths and skips
 # only pak* chunks, so shaders_*_000.vpk dies as a "corrupt VPK directory".

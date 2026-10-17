@@ -10,7 +10,7 @@ one level at a time, not on IN_MOVED_TO). The engine scans its content before it
 starts watching, so every existing subdirectory stays unwatched and edits in them
 never reach it. This moves DIR's subdirectories aside, recreates them top-down
 with mkdir, waiting for wineserver to watch each one before making its children,
-and moves the files back. Run it after the engine logs "AssetSystem initialized".
+and moves the files back. tools.sh runs it once the engine logs "AssetSystem initialized".
 On failure, files still in the stash are moved back before exiting.
 """
 
@@ -96,7 +96,7 @@ def remove_dirs(stash: Path, dirs: list[Path]) -> None:
 
 def rearm(pid: int, root: Path) -> tuple[int, int]:
     try:
-        wait_watched(pid, root, timeout=0)
+        wait_watched(pid, root, timeout=10)
     except RuntimeError:
         raise SystemExit(
             f"rearm_watch.py: the engine is not watching {root} (running with -addon?)"

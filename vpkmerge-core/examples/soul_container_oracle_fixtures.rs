@@ -69,12 +69,7 @@ impl Args {
     fn parse() -> Result<Self> {
         let mut out_dir = None;
         let mut cases = Vec::new();
-        let mut csdk_root = PathBuf::from("/home/esoc/csdk12/Reduced_CSDK_12");
-        let mut proton = PathBuf::from(
-            "/home/esoc/.local/share/Steam/steamapps/common/Proton - Experimental/proton",
-        );
-        let mut steam_root = PathBuf::from("/home/esoc/.local/share/Steam");
-        let mut proton_prefix = PathBuf::from("/tmp/proton-vpkmerge-rc");
+        let mut sdk = vpkmerge_core::sdk::SdkConfig::default();
         let mut force = false;
         let mut keep_csdk_staging = false;
 
@@ -88,13 +83,14 @@ impl Args {
             } else if arg == "--case" {
                 cases.push(parse_case(next_value(&mut args, "--case")?)?);
             } else if arg == "--csdk-root" {
-                csdk_root = PathBuf::from(next_value(&mut args, "--csdk-root")?);
+                sdk.root = Some(PathBuf::from(next_value(&mut args, "--csdk-root")?));
             } else if arg == "--proton" {
-                proton = PathBuf::from(next_value(&mut args, "--proton")?);
+                sdk.proton = Some(PathBuf::from(next_value(&mut args, "--proton")?));
             } else if arg == "--steam-root" {
-                steam_root = PathBuf::from(next_value(&mut args, "--steam-root")?);
+                sdk.steam_root = Some(PathBuf::from(next_value(&mut args, "--steam-root")?));
             } else if arg == "--proton-prefix" {
-                proton_prefix = PathBuf::from(next_value(&mut args, "--proton-prefix")?);
+                sdk.compat_data_path =
+                    Some(PathBuf::from(next_value(&mut args, "--proton-prefix")?));
             } else if arg == "--force" {
                 force = true;
             } else if arg == "--keep-csdk-staging" {
@@ -119,13 +115,14 @@ impl Args {
             bail!("at least one --case NAME=GLB or positional GLB is required");
         }
 
+        let sdk = sdk.resolve()?;
         Ok(Self {
             out_dir,
             cases,
-            csdk_root,
-            proton,
-            steam_root,
-            proton_prefix,
+            csdk_root: sdk.root,
+            proton: sdk.proton,
+            steam_root: sdk.steam_root,
+            proton_prefix: sdk.compat_data_path,
             force,
             keep_csdk_staging,
         })

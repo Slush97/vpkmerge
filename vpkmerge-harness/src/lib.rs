@@ -38,6 +38,16 @@ pub struct CsdkConfig {
     pub proton: PathBuf,
 }
 
+impl CsdkConfig {
+    pub fn status(&self) -> Result<vpkmerge_core::sdk::SdkStatus> {
+        vpkmerge_core::sdk::status(&vpkmerge_core::sdk::SdkConfig {
+            root: Some(self.root.clone()),
+            proton: Some(self.proton.clone()),
+            ..Default::default()
+        })
+    }
+}
+
 impl Project {
     pub fn load(path: &Path) -> Result<Self> {
         let project: Self = serde_json::from_slice(
@@ -144,28 +154,32 @@ fn page_end(offset: usize, limit: usize, total: usize) -> Result<(usize, usize)>
 pub fn execute(project: &Project, call: ToolCall) -> Result<Value> {
     project.validate()?;
     match call {
-        ToolCall::GetCapabilities {} => Ok(json!({
-            "schema_version": SCHEMA_VERSION,
-            "tools": ["get_capabilities", "inspect_mod", "detect_conflicts"],
-            "workspace_exists": project.workspace.is_dir(),
-            "game_pak_exists": project.game_pak.as_ref().is_some_and(|p| p.is_file()),
-            "blender": {
-                "configured": project.blender.is_some(),
-                "adapter_implemented": false,
-                "addon_snapshot_adapter_implemented": true,
-                "live_view_implemented": false,
-                "connection_tested": false
-            },
-            "csdk": {
-                "configured": project.csdk.is_some(),
-                "compiler_exists": project.csdk.as_ref().is_some_and(|c| c.root.join("game/bin_tools/win64/resourcecompiler.exe").is_file()),
-                "proton_exists": project.csdk.as_ref().is_some_and(|c| c.proton.is_file()),
-                "adapter_implemented": false,
-                "execution_tested": false
-            },
-            "model_provider_implemented": false,
-            "mcp_transport_implemented": false
-        })),
+        ToolCall::GetCapabilities {} => {
+            let sdk = project.csdk.as_ref().map(CsdkConfig::status).transpose()?;
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION,
+                "tools": ["get_capabilities", "inspect_mod", "detect_conflicts"],
+                "workspace_exists": project.workspace.is_dir(),
+                "game_pak_exists": project.game_pak.as_ref().is_some_and(|p| p.is_file()),
+                "blender": {
+                    "configured": project.blender.is_some(),
+                    "adapter_implemented": false,
+                    "addon_snapshot_adapter_implemented": true,
+                    "live_view_implemented": false,
+                    "connection_tested": false
+                },
+                "csdk": {
+                    "configured": project.csdk.is_some(),
+                    "compiler_exists": sdk.as_ref().is_some_and(|s| s.compiler.is_some()),
+                    "proton_exists": sdk.as_ref().is_some_and(|s| s.proton_present),
+                    "adapter_implemented": false,
+                    "execution_tested": false,
+                    "status": sdk
+                },
+                "model_provider_implemented": false,
+                "mcp_transport_implemented": false
+            }))
+        }
         ToolCall::InspectMod {
             path,
             offset,

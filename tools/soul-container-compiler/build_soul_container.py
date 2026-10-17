@@ -16,22 +16,14 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import sdk_compile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 BLENDER_STAGE = HERE / "prepare_soul_container_blender.py"
-DEFAULT_CSDK_ROOT = Path(os.environ.get("CSDK_ROOT", "/home/esoc/csdk12/Reduced_CSDK_12"))
-DEFAULT_PROTON = Path(
-    os.environ.get(
-        "PROTON",
-        "/home/esoc/.local/share/Steam/steamapps/common/Proton - Experimental/proton",
-    )
-)
-DEFAULT_STEAM_ROOT = Path(os.environ.get("STEAM_ROOT", "/home/esoc/.local/share/Steam"))
-DEFAULT_PROTON_PREFIX = Path(os.environ.get("STEAM_COMPAT_DATA_PATH", "/tmp/proton-vpkmerge-rc"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -46,10 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-largest-axis", type=float, default=12.65)
     parser.add_argument("--source-units-per-blender", type=float, default=100.0)
     parser.add_argument("--physics-radius", type=float, default=7.0)
-    parser.add_argument("--csdk-root", type=Path, default=DEFAULT_CSDK_ROOT)
-    parser.add_argument("--proton", type=Path, default=DEFAULT_PROTON)
-    parser.add_argument("--steam-root", type=Path, default=DEFAULT_STEAM_ROOT)
-    parser.add_argument("--proton-prefix", type=Path, default=DEFAULT_PROTON_PREFIX)
+    sdk_compile.add_arguments(parser)
     parser.add_argument("--blender", default=os.environ.get("BLENDER", "blender"))
     parser.add_argument("--force", action="store_true", help="remove existing CSDK addon staging dirs")
     parser.add_argument("--keep-staging", action="store_true", help="keep generated content/game staging dirs")
@@ -62,10 +51,6 @@ def run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None =
     display = " ".join(cmd)
     print(f"+ {display}", flush=True)
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
-
-
-def wine_z_path(path: Path) -> str:
-    return "Z:" + str(path.resolve()).replace("/", "\\")
 
 
 def validate_addon_name(addon: str) -> None:
@@ -128,17 +113,17 @@ def main() -> int:
     validate_addon_name(args.addon)
 
     input_glb = args.input_glb.resolve()
-    csdk_root = args.csdk_root.resolve()
+    csdk_root = args.csdk_root.expanduser().resolve()
     output = (args.output or (REPO_ROOT / "target" / f"{args.addon}_dir.vpk")).resolve()
     content_addon = csdk_root / "content" / "citadel_addons" / args.addon
     game_addon = csdk_root / "game" / "citadel_addons" / args.addon
-    source_dir = content_addon / args.model_rel
-    compiler_dir = csdk_root / "game" / "bin_tools" / "win64"
+    sdk_compile.check_staging(content_addon)
+    sdk_compile.check_staging(game_addon)
+    source_dir = content_addon / sdk_compile.relative_path(args.model_rel)
 
     require_file(input_glb, "input GLB")
-    require_file(args.proton, "Proton executable")
     require_file(BLENDER_STAGE, "Blender stage script")
-    require_dir(compiler_dir, "resourcecompiler directory")
+    sdk_compile.require_ready(args)
 
     remove_staging(content_addon, force=args.force)
     remove_staging(game_addon, force=args.force)
@@ -167,49 +152,10 @@ def main() -> int:
     source_vmdl = source_dir / "soul_container.vmdl"
     require_file(source_vmdl, "generated source model")
 
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
-        filelist = Path(f.name)
-        f.write(wine_z_path(source_vmdl) + "\n")
-
-    rc_env = os.environ.copy()
-    rc_env.update(
-        {
-            "STEAM_COMPAT_DATA_PATH": str(args.proton_prefix),
-            "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(args.steam_root),
-            "SteamAppId": "1422450",
-            "SteamGameId": "1422450",
-            "VPROJECT": "1",
-        }
-    )
-
-    try:
-        run(
-            [
-                str(args.proton),
-                "run",
-                "resourcecompiler.exe",
-                "-game",
-                "citadel",
-                "-addon",
-                args.addon,
-                "-fshallow",
-                "-nop4",
-                "-v",
-                "-consoleapp",
-                "-consolelog",
-                "-condebug",
-                "-toconsole",
-                "-danger_mode_ignore_schema_mismatches",
-                "-filelist",
-                wine_z_path(filelist),
-            ],
-            cwd=compiler_dir,
-            env=rc_env,
-        )
-    finally:
-        filelist.unlink(missing_ok=True)
+    sdk_compile.compile_assets(args, [source_vmdl])
 
     require_dir(game_addon, "compiled game addon")
+    sdk_compile.check_staging(game_addon)
     run(
         [
             "cargo",

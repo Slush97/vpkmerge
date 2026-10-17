@@ -13,25 +13,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
-import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import sdk_compile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 BLENDER_STAGE = HERE / "prepare_hero_blender.py"
-DEFAULT_CSDK_ROOT = Path(os.environ.get("CSDK_ROOT", "/home/esoc/csdk12/Reduced_CSDK_12"))
-DEFAULT_PROTON = Path(
-    os.environ.get(
-        "PROTON",
-        "/home/esoc/.local/share/Steam/steamapps/common/Proton - Experimental/proton",
-    )
-)
-DEFAULT_STEAM_ROOT = Path(os.environ.get("STEAM_ROOT", "/home/esoc/.local/share/Steam"))
-DEFAULT_PROTON_PREFIX = Path(os.environ.get("STEAM_COMPAT_DATA_PATH", "/tmp/proton-vpkmerge-rc"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -103,10 +95,7 @@ def parse_args() -> argparse.Namespace:
                         "occluders) from the swapped mesh, on the bones the donor uses "
                         "(dstf_bones). Requires --donor-vpk.")
     p.add_argument("--output", type=Path, default=None)
-    p.add_argument("--csdk-root", type=Path, default=DEFAULT_CSDK_ROOT)
-    p.add_argument("--proton", type=Path, default=DEFAULT_PROTON)
-    p.add_argument("--steam-root", type=Path, default=DEFAULT_STEAM_ROOT)
-    p.add_argument("--proton-prefix", type=Path, default=DEFAULT_PROTON_PREFIX)
+    sdk_compile.add_arguments(p, hero=True)
     p.add_argument("--blender", default=os.environ.get("BLENDER", "blender"))
     p.add_argument("--force", action="store_true")
     p.add_argument("--stage-only", action="store_true",
@@ -224,23 +213,26 @@ def extract_donor_model(args: argparse.Namespace, dest: Path) -> Path:
 
 def main() -> int:
     args = parse_args()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.addon):
-        raise SystemExit(f"addon name must be file-name safe: {args.addon!r}")
+    sdk_compile.validate_addon(args.addon)
+    if args.stage_only and args.finish_only:
+        raise SystemExit("--stage-only and --finish-only are mutually exclusive")
+    sdk_compile.validate_addon(args.model_name)
     if (args.physics_from_donor or args.distance_fields_from_donor) and not args.donor_vpk:
         raise SystemExit("--physics-from-donor / --distance-fields-from-donor need --donor-vpk")
 
     input_glb = args.input_glb.resolve()
-    csdk_root = args.csdk_root.resolve()
+    csdk_root = args.csdk_root.expanduser().resolve()
     output = (args.output or (REPO_ROOT / "target" / f"{args.addon}_dir.vpk")).resolve()
     content_addon = csdk_root / "content" / "citadel_addons" / args.addon
     game_addon = csdk_root / "game" / "citadel_addons" / args.addon
-    source_dir = content_addon / args.model_rel
-    compiler_dir = csdk_root / "game" / "bin_tools" / "win64"
+    sdk_compile.check_staging(content_addon)
+    sdk_compile.check_staging(game_addon)
+    source_dir = content_addon / sdk_compile.relative_path(args.model_rel)
 
     require_file(input_glb, "input GLB")
-    require_file(args.proton, "Proton executable")
     require_file(BLENDER_STAGE, "Blender stage script")
-    require_dir(compiler_dir, "resourcecompiler directory")
+    if not args.stage_only and not args.finish_only:
+        sdk_compile.require_ready(args)
 
     # --finish-only reuses the GUI-compiled game_addon (and the staged content
     # from a prior --stage-only run); never wipe them.
@@ -333,35 +325,11 @@ def main() -> int:
             print("animgraph/flags/keyValueText and pack the addon VPK.")
             return 0
 
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
-            filelist = Path(f.name)
-            f.write(wine_z_path(source_vmdl) + "\n")
-
-        rc_env = os.environ.copy()
-        rc_env.update({
-            "STEAM_COMPAT_DATA_PATH": str(args.proton_prefix),
-            "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(args.steam_root),
-            "SteamAppId": "1422450",
-            "SteamGameId": "1422450",
-            "VPROJECT": "1",
-        })
-
-        # NOTE: the Proton runtime (post 2026-06 update) no longer resolves a
-        # cwd-relative exe name ("Failed to create process ...: 2"); pass the exe by
-        # absolute Z: path.
-        rc_exe_z = wine_z_path(compiler_dir / "resourcecompiler.exe")
-        try:
-            run([str(args.proton), "run", rc_exe_z,
-                 "-game", "citadel", "-addon", args.addon,
-                 "-fshallow", "-nop4", "-v", "-consoleapp", "-consolelog",
-                 "-condebug", "-toconsole",
-                 "-danger_mode_ignore_schema_mismatches",
-                 "-filelist", wine_z_path(filelist)],
-                cwd=compiler_dir, env=rc_env)
-        finally:
-            filelist.unlink(missing_ok=True)
+        sdk_compile.compile_assets(args, [source_vmdl])
 
     require_dir(game_addon, "compiled game addon")
+    sdk_compile.check_staging(game_addon)
+    require_file(game_addon / args.model_rel / f"{args.model_name}.vmdl_c", "compiled model")
 
     # Inject the NM animgraph refs the headless compiler omits (m_animGraph2Refs
     # + m_vecNmSkeletonRefs). These are what make the NM motion-matching graph

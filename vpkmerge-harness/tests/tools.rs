@@ -93,3 +93,46 @@ fn cli_rejects_unknown_tools_with_structured_error() {
     assert_eq!(body["ok"], false);
     assert!(body["error"].as_str().unwrap().contains("unknown variant"));
 }
+
+#[test]
+fn sdk_capabilities_detect_layouts_without_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init_project(dir.path(), "SDK fixture".into()).unwrap();
+    let mut project = Project::load(&manifest).unwrap();
+    let unconfigured = execute(&project, ToolCall::GetCapabilities {}).unwrap();
+    assert_eq!(unconfigured["csdk"]["configured"], false);
+    assert!(unconfigured["csdk"]["status"].is_null());
+    for (layout, compiler_dir) in [("native", "bin"), ("csdk12", "bin_tools")] {
+        let root = dir.path().join(layout);
+        let compiler = root.join(format!("game/{compiler_dir}/win64/resourcecompiler.exe"));
+        std::fs::create_dir_all(compiler.parent().unwrap()).unwrap();
+        std::fs::write(&compiler, "not executable").unwrap();
+        let proton = root.join("proton");
+        std::fs::write(&proton, "not executable").unwrap();
+        project.csdk =
+            Some(serde_json::from_value(json!({"root": root, "proton": proton})).unwrap());
+        let before = std::fs::metadata(&root).unwrap().modified().unwrap();
+        let result = execute(&project, ToolCall::GetCapabilities {}).unwrap();
+        let sdk = &result["csdk"];
+        assert_eq!(sdk["compiler_exists"], true);
+        assert_eq!(sdk["proton_exists"], true);
+        assert_eq!(sdk["status"]["layout"], layout);
+        assert_eq!(sdk["adapter_implemented"], false);
+        assert_eq!(sdk["execution_tested"], false);
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().modified().unwrap(),
+            before
+        );
+        assert!(!root.join("content").exists());
+        std::fs::remove_file(&compiler).unwrap();
+        std::fs::remove_file(&proton).unwrap();
+        let result = execute(&project, ToolCall::GetCapabilities {}).unwrap();
+        assert_eq!(result["csdk"]["status"]["layout"], "unknown");
+        assert_eq!(result["csdk"]["compiler_exists"], false);
+        assert_eq!(result["csdk"]["proton_exists"], false);
+        std::fs::remove_dir_all(&root).unwrap();
+        let result = execute(&project, ToolCall::GetCapabilities {}).unwrap();
+        assert_eq!(result["csdk"]["status"]["layout"], "missing");
+        assert!(!root.exists());
+    }
+}

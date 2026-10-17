@@ -9,13 +9,27 @@ source content and lets the Source 2 compiler produce the compiled resources.
 ## Prerequisites
 
 - Blender on `PATH`, or set `BLENDER=/path/to/blender`.
-- Deadlock CSDK extracted at `/home/esoc/csdk12/Reduced_CSDK_12`, or set
-  `CSDK_ROOT=/path/to/Reduced_CSDK_12`.
+- A staged SDK, default `/mnt/storage/csdk-native`. Override with `--csdk-root`,
+  then `CSDK_ROOT`, then `CSDK_NATIVE_ROOT`. Native `game/bin/win64` and legacy
+  `game/bin_tools/win64` are recognized; legacy CSDK12 is unverified by this runner.
 - Proton at
-  `/home/esoc/.local/share/Steam/steamapps/common/Proton - Experimental/proton`,
-  or set `PROTON=/path/to/proton`.
-- Steam root at `/home/esoc/.local/share/Steam`, or set
-  `STEAM_ROOT=/path/to/Steam`.
+  `~/.local/share/Steam/steamapps/common/Proton - Experimental/proton`,
+  or set `PROTON=/path/to/proton` / `--proton`.
+- Steam root at `~/.local/share/Steam`, overridden by `STEAM_ROOT` / `--steam-root`.
+- Prefix: `--proton-prefix`, then `RC_COMPAT_DATA_PATH`, then
+  `STEAM_COMPAT_DATA_PATH`, then `/tmp/proton-csdk-rc`. Keep it separate from a
+  running tools engine's prefix.
+- Build `cargo build -p vpkmerge-cli`. The shared bridge uses `VPKMERGE_BIN` when
+  set, else executable `target/debug/vpkmerge`, then release, then `cargo run`.
+
+Run `target/debug/vpkmerge sdk status --json` first. Native freshness checks block
+stale stages; status never restages. Compilation retains a per-run log/filelist,
+checks the process, summary and fresh outputs, and stops before packing on failure.
+Historical CSDK12 oracle results in [the pipeline notes](../../docs/soul-container-resourcecompiler.md)
+remain historical evidence. Real execution of the migrated soul path on the retail
+stage is still pending; fake-launcher tests are not retail compiler acceptance.
+Equivalent host RC commands also leave the actual wrapper launch unverified.
+See the [host acceptance record](../csdk-native/probes/integration/RESULTS.md).
 
 ## Build A VPK
 
@@ -34,7 +48,7 @@ The pipeline is:
 ```text
 GLB
 -> Blender import, center, scale, FBX export, VMAT/PNG/VMDL source generation
--> resourcecompiler.exe through Proton
+-> shared vpkmerge sdk runner -> absolute resourcecompiler.exe path through Proton
 -> game/citadel_addons/<addon> compiled output
 -> pack_tree dir VPK
 ```

@@ -42,15 +42,22 @@ absolute paths for `game_pak` and optional integration settings:
     "blend_file": null
   },
   "csdk": {
-    "root": "/path/to/Reduced_CSDK_12",
+    "root": "/mnt/storage/csdk-native",
     "proton": "/path/to/proton"
   }
 }
 ```
 
 Those are fields to insert into the full manifest, not a replacement manifest.
-The doctor checks file presence only; it does not establish compiler compatibility
-or Blender connectivity. The Blender server name refers to your agent host's MCP
+The doctor reads shared SDK status for native `game/bin/win64` and legacy
+`game/bin_tools/win64` layouts, including native stage freshness. It creates no
+files and launches nothing; legacy CSDK12 compatibility remains unverified.
+The manifest's `root` and `proton` override SDK environment defaults. Shared SDK
+callers otherwise use `CSDK_ROOT`, then `CSDK_NATIVE_ROOT`, then
+`/mnt/storage/csdk-native`; `PROTON` overrides the home-relative Steam default.
+Prefix resolution uses `RC_COMPAT_DATA_PATH`, then `STEAM_COMPAT_DATA_PATH`, then
+`/tmp/proton-csdk-rc`. The resolved prefix is reported but never created by doctor.
+Compiler presence or readiness does not establish execution or Blender connectivity. The Blender server name refers to your agent host's MCP
 configuration, not the addon's TCP socket.
 
 ## Desktop Workshop
@@ -111,8 +118,9 @@ CSDK routes must be checked individually before promising an authoring round tri
    entry-level validation, durable run records, and cancellation.
 2. MCP server transport for these tools; host-managed Blender MCP discovery and
    calls. Save a `.blend` checkpoint and record object/skeleton/material mappings.
-3. CSDK adapter around existing compiler wrappers: unique addon staging, logs,
-   timeouts, output freshness checks, and tool/game build provenance.
+3. Harness execution adapter around the shared Rust SDK runner: unique addon
+   staging, durable jobs and timeouts. Current harness SDK support is read-only
+   capability reporting; adapter and execution-tested flags remain false.
 4. Model-provider tool loop, skill loading, and real-job evaluations. Store API
    credentials outside project manifests; do not hard-code a model choice.
 5. Tauri workbench for projects, runs, previews, and artifacts. Run blocking asset

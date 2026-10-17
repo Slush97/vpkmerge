@@ -26,15 +26,8 @@ use std::path::{Path, PathBuf};
 
 const INSTALLED_PROOF_VPK: &str =
     "/home/esoc/.steam/steam/steamapps/common/Deadlock/game/citadel/addons/pak06_dir.vpk";
-const DEFAULT_BLENDER_SOURCE_DIR: &str =
-    "/home/esoc/csdk12/Reduced_CSDK_12/content/citadel_addons/test/models/props_gameplay/soul_container_glbprobe";
 const DEFAULT_MODEL_REL: &str = "models/props_gameplay/soul_container_glbprobe";
 const DEFAULT_CANDIDATE_MODEL_REL: &str = "models/props_gameplay/soul_container";
-const DEFAULT_CSDK_ROOT: &str = "/home/esoc/csdk12/Reduced_CSDK_12";
-const DEFAULT_PROTON: &str =
-    "/home/esoc/.local/share/Steam/steamapps/common/Proton - Experimental/proton";
-const DEFAULT_STEAM_ROOT: &str = "/home/esoc/.local/share/Steam";
-const DEFAULT_PROTON_PREFIX: &str = "/tmp/proton-vpkmerge-rc";
 const BLENDER_FOOTER_MAGIC_A: [u8; 16] = [
     0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66, 0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e,
 ];
@@ -206,17 +199,14 @@ struct Args {
 impl Args {
     fn parse() -> Result<Self> {
         let mut candidate_fbx = None;
-        let mut blender_source_dir = PathBuf::from(DEFAULT_BLENDER_SOURCE_DIR);
+        let mut blender_source_dir = None;
         let mut baseline_fbx = None;
         let mut model_rel = DEFAULT_MODEL_REL.to_string();
         let mut candidate_model_rel = DEFAULT_CANDIDATE_MODEL_REL.to_string();
         let mut out_dir =
             PathBuf::from(format!("/tmp/vpkmerge-fbx-mutation-{}", std::process::id()));
         let mut addon_prefix = "vpkmerge_fbxmut".to_string();
-        let mut csdk_root = PathBuf::from(DEFAULT_CSDK_ROOT);
-        let mut proton = PathBuf::from(DEFAULT_PROTON);
-        let mut steam_root = PathBuf::from(DEFAULT_STEAM_ROOT);
-        let mut proton_prefix = PathBuf::from(DEFAULT_PROTON_PREFIX);
+        let mut sdk = vpkmerge_core::sdk::SdkConfig::default();
         let mut keep_staging = false;
         let mut write_only = false;
         let mut stop_on_failure = false;
@@ -230,7 +220,10 @@ impl Args {
                 print_usage();
                 std::process::exit(0);
             } else if arg == "--blender-source-dir" {
-                blender_source_dir = PathBuf::from(next_value(&mut args, "--blender-source-dir")?);
+                blender_source_dir = Some(PathBuf::from(next_value(
+                    &mut args,
+                    "--blender-source-dir",
+                )?));
             } else if arg == "--baseline-fbx" {
                 baseline_fbx = Some(PathBuf::from(next_value(&mut args, "--baseline-fbx")?));
             } else if arg == "--model-rel" {
@@ -248,13 +241,14 @@ impl Args {
                     .to_string_lossy()
                     .into_owned();
             } else if arg == "--csdk-root" {
-                csdk_root = PathBuf::from(next_value(&mut args, "--csdk-root")?);
+                sdk.root = Some(PathBuf::from(next_value(&mut args, "--csdk-root")?));
             } else if arg == "--proton" {
-                proton = PathBuf::from(next_value(&mut args, "--proton")?);
+                sdk.proton = Some(PathBuf::from(next_value(&mut args, "--proton")?));
             } else if arg == "--steam-root" {
-                steam_root = PathBuf::from(next_value(&mut args, "--steam-root")?);
+                sdk.steam_root = Some(PathBuf::from(next_value(&mut args, "--steam-root")?));
             } else if arg == "--proton-prefix" {
-                proton_prefix = PathBuf::from(next_value(&mut args, "--proton-prefix")?);
+                sdk.compat_data_path =
+                    Some(PathBuf::from(next_value(&mut args, "--proton-prefix")?));
             } else if arg == "--mode" {
                 mode = next_value(&mut args, "--mode")?.to_string_lossy().parse()?;
             } else if arg == "--features" {
@@ -284,18 +278,19 @@ impl Args {
             bail!("candidate Rust FBX path is required");
         };
 
+        let sdk = sdk.resolve()?;
         Ok(Self {
             candidate_fbx,
-            blender_source_dir,
+            blender_source_dir: blender_source_dir.context("--blender-source-dir is required")?,
             baseline_fbx,
             model_rel,
             candidate_model_rel,
             out_dir,
             addon_prefix,
-            csdk_root,
-            proton,
-            steam_root,
-            proton_prefix,
+            csdk_root: sdk.root,
+            proton: sdk.proton,
+            steam_root: sdk.steam_root,
+            proton_prefix: sdk.compat_data_path,
             keep_staging,
             write_only,
             stop_on_failure,
@@ -307,11 +302,16 @@ impl Args {
 
     fn validate(&self) -> Result<()> {
         validate_addon_name(&self.addon_prefix)?;
-        require_file(&self.proton, "Proton executable")?;
-        require_dir(
-            &self.csdk_root.join("game/bin_tools/win64"),
-            "resourcecompiler directory",
-        )?;
+        let status = vpkmerge_core::sdk::status(&vpkmerge_core::sdk::SdkConfig {
+            root: Some(self.csdk_root.clone()),
+            proton: Some(self.proton.clone()),
+            steam_root: Some(self.steam_root.clone()),
+            compat_data_path: Some(self.proton_prefix.clone()),
+            ..Default::default()
+        })?;
+        if !status.ready {
+            bail!("SDK is not ready: {:?}", status.diagnostics);
+        }
         if self.model_rel.starts_with('/') || self.model_rel.contains('\\') {
             bail!("--model-rel must be Source-relative with forward slashes");
         }
@@ -325,7 +325,7 @@ impl Args {
 fn print_usage() {
     eprintln!(
         "usage: soul_container_fbx_mutation <candidate-rust-model.fbx> \
-         [--blender-source-dir PATH] [--baseline-fbx PATH] [--model-rel REL] \
+         --blender-source-dir PATH [--baseline-fbx PATH] [--model-rel REL] \
          [--candidate-model-rel REL] [--out-dir PATH] [--mode cumulative|isolated|both] \
          [--features a,b,c] [--write-only] [--keep-staging] [--stop-on-failure]"
     );

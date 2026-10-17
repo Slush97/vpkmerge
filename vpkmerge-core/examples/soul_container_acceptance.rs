@@ -86,12 +86,7 @@ impl Args {
     fn parse() -> Result<Self> {
         let mut paths = Vec::new();
         let mut addon = format!("vpkmerge_soul_accept_{}", std::process::id());
-        let mut csdk_root = PathBuf::from("/home/esoc/csdk12/Reduced_CSDK_12");
-        let mut proton = PathBuf::from(
-            "/home/esoc/.local/share/Steam/steamapps/common/Proton - Experimental/proton",
-        );
-        let mut steam_root = PathBuf::from("/home/esoc/.local/share/Steam");
-        let mut proton_prefix = PathBuf::from("/tmp/proton-vpkmerge-rc");
+        let mut sdk = vpkmerge_core::sdk::SdkConfig::default();
         let mut keep_staging = true;
 
         let mut args = std::env::args_os().skip(1);
@@ -104,13 +99,14 @@ impl Args {
                     .to_string_lossy()
                     .into_owned();
             } else if arg == "--csdk-root" {
-                csdk_root = PathBuf::from(next_value(&mut args, "--csdk-root")?);
+                sdk.root = Some(PathBuf::from(next_value(&mut args, "--csdk-root")?));
             } else if arg == "--proton" {
-                proton = PathBuf::from(next_value(&mut args, "--proton")?);
+                sdk.proton = Some(PathBuf::from(next_value(&mut args, "--proton")?));
             } else if arg == "--steam-root" {
-                steam_root = PathBuf::from(next_value(&mut args, "--steam-root")?);
+                sdk.steam_root = Some(PathBuf::from(next_value(&mut args, "--steam-root")?));
             } else if arg == "--proton-prefix" {
-                proton_prefix = PathBuf::from(next_value(&mut args, "--proton-prefix")?);
+                sdk.compat_data_path =
+                    Some(PathBuf::from(next_value(&mut args, "--proton-prefix")?));
             } else if arg == "--discard-staging" {
                 keep_staging = false;
             } else if arg.to_string_lossy().starts_with("--") {
@@ -124,14 +120,15 @@ impl Args {
             print_usage();
             bail!("expected input GLB and output VPK path");
         }
+        let sdk = sdk.resolve()?;
         Ok(Self {
             glb: paths.remove(0),
             output_vpk: paths.remove(0),
             addon,
-            csdk_root,
-            proton,
-            steam_root,
-            proton_prefix,
+            csdk_root: sdk.root,
+            proton: sdk.proton,
+            steam_root: sdk.steam_root,
+            proton_prefix: sdk.compat_data_path,
             keep_staging,
         })
     }

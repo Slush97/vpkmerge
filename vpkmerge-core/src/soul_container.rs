@@ -19,7 +19,6 @@ use gltf::mesh::Mode;
 use image::{ColorType, ImageFormat};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Stock soul-container source/compiled model folder.
 pub const DEFAULT_SOUL_CONTAINER_MODEL_REL: &str = "models/props_gameplay/soul_container";
@@ -1808,20 +1807,39 @@ fn compile_with_resourcecompiler(
 ) -> Result<SoulContainerCompileReport> {
     validate_addon_name(&backend.addon)?;
     require_dir(source_root, "source root")?;
-    require_file(&backend.proton, "Proton executable")?;
+    validate_options(options)?;
+    let config = crate::sdk::SdkConfig {
+        root: Some(backend.csdk_root.clone()),
+        proton: Some(backend.proton.clone()),
+        steam_root: Some(backend.steam_root.clone()),
+        compat_data_path: Some(backend.proton_prefix.clone()),
+        ..Default::default()
+    }
+    .resolve()?;
+    let status = crate::sdk::inspect(&config)?;
+    if !status.ready {
+        bail!("SDK is not ready: {:?}", status.diagnostics);
+    }
 
-    let content_addon = backend
-        .csdk_root
+    let content_addon = config
+        .root
         .join("content")
         .join("citadel_addons")
         .join(&backend.addon);
-    let game_addon = backend
-        .csdk_root
+    let game_addon = config
+        .root
         .join("game")
         .join("citadel_addons")
         .join(&backend.addon);
-    let compiler_dir = backend.csdk_root.join("game/bin_tools/win64");
-    require_dir(&compiler_dir, "resourcecompiler directory")?;
+    for path in [&content_addon, &game_addon] {
+        validate_staging_path(&config.root, path)?;
+        if path.exists() && !backend.force {
+            bail!(
+                "staging path exists; set ResourceCompilerBackend::force to remove it: {}",
+                path.display()
+            );
+        }
+    }
 
     remove_staging(&content_addon, backend.force)?;
     remove_staging(&game_addon, backend.force)?;
@@ -1832,42 +1850,22 @@ fn compile_with_resourcecompiler(
         .join("soul_container.vmdl");
     require_file(&source_vmdl, "generated source model")?;
 
-    let filelist = tempfile::NamedTempFile::new().context("creating resourcecompiler filelist")?;
-    std::fs::write(filelist.path(), format!("{}\n", wine_z_path(&source_vmdl)))
-        .context("writing resourcecompiler filelist")?;
-
-    let mut cmd = Command::new(&backend.proton);
-    cmd.arg("run")
-        .arg("resourcecompiler.exe")
-        .arg("-game")
-        .arg("citadel")
-        .arg("-addon")
-        .arg(&backend.addon)
-        .arg("-fshallow")
-        .arg("-nop4")
-        .arg("-v")
-        .arg("-consoleapp")
-        .arg("-consolelog")
-        .arg("-condebug")
-        .arg("-toconsole")
-        .arg("-danger_mode_ignore_schema_mismatches");
-    for arg in &backend.extra_args {
-        cmd.arg(arg);
-    }
-    cmd.arg("-filelist")
-        .arg(wine_z_path(filelist.path()))
-        .current_dir(&compiler_dir)
-        .env("STEAM_COMPAT_DATA_PATH", &backend.proton_prefix)
-        .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &backend.steam_root)
-        .env("SteamAppId", "1422450")
-        .env("SteamGameId", "1422450")
-        .env("VPROJECT", "1");
-
-    let status = cmd
-        .status()
-        .context("running resourcecompiler through Proton")?;
-    if !status.success() {
-        bail!("resourcecompiler failed with status {status}");
+    let report = crate::sdk::compile_resolved(
+        &config,
+        &crate::sdk::CompileRequest {
+            addon: backend.addon.clone(),
+            sources: vec![source_vmdl],
+            extra_args: backend.extra_args.clone(),
+            clean: false,
+        },
+    )?;
+    if !report.success() {
+        bail!(
+            "resourcecompiler failed (log: {}): summary {:?}; {:?}",
+            report.log_path.display(),
+            report.summary,
+            report.diagnostics
+        );
     }
 
     let entries = pack_directory(&game_addon, output_vpk)?;
@@ -2120,6 +2118,22 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_staging_path(root: &Path, path: &Path) -> Result<()> {
+    let real_root = root.canonicalize()?;
+    for parent in path.ancestors().take_while(|parent| *parent != root) {
+        if let Ok(metadata) = std::fs::symlink_metadata(parent) {
+            if metadata.file_type().is_symlink() || !parent.canonicalize()?.starts_with(&real_root)
+            {
+                bail!(
+                    "staging path escapes owned SDK directories: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remove_staging(path: &Path, force: bool) -> Result<()> {
     if !path.exists() {
         return Ok(());
@@ -2185,10 +2199,6 @@ fn require_dir(path: &Path, label: &str) -> Result<()> {
         bail!("{label} not found: {}", path.display());
     }
     Ok(())
-}
-
-fn wine_z_path(path: &Path) -> String {
-    format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
 }
 
 fn unique_safe_name(raw: &str, fallback: &str, used: &mut HashSet<String>) -> String {

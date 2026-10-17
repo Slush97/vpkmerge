@@ -1,0 +1,566 @@
+#![cfg(unix)]
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use vpkmerge_core::sdk::{self, CompileRequest, Freshness, SdkConfig, SdkLayout};
+
+struct Fixture {
+    temp: tempfile::TempDir,
+    config: sdk::ResolvedSdkConfig,
+    source: PathBuf,
+}
+
+fn put(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+impl Fixture {
+    fn new(native: bool) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sdk with spaces");
+        let retail = temp.path().join("retail/game");
+        let proton = temp.path().join("fake proton");
+        put(
+            &root.join(if native {
+                "game/bin/win64/resourcecompiler.exe"
+            } else {
+                "game/bin_tools/win64/resourcecompiler.exe"
+            }),
+            "fake",
+        );
+        put(
+            &retail.join("citadel/steam.inf"),
+            "ClientVersion=10\r\nSourceRevision=20\r\n",
+        );
+        put(
+            &root.join("game/citadel/steam.inf"),
+            "ClientVersion=10\r\nSourceRevision=20\r\n",
+        );
+        for name in ["pak01_dir.vpk", "pak01_000.vpk"] {
+            put(&retail.join("citadel").join(name), "pak");
+            symlink(
+                retail.join("citadel").join(name),
+                root.join("game/citadel").join(name),
+            )
+            .unwrap();
+        }
+        put(
+            &proton,
+            r#"#!/bin/bash
+set -eu
+printf '%s\n' "$@" > "$0.args"
+printf '%s\n' "$PWD" "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH" > "$0.env"
+[[ $1 == run && $2 == Z:\\*resourcecompiler.exe ]] || exit 90
+shift 2
+while (($#)); do
+    case "$1" in
+        -con_logfile) log=${2#Z:}; log=${log//\\//}; shift 2;;
+        -filelist) list=${2#Z:}; list=${list//\\//}; shift 2;;
+        *) shift;;
+    esac
+done
+mode=$(<"$0.mode")
+printf 'launcher stdout must not leak into JSON\n'
+printf 'launcher stderr\n' >&2
+[[ $mode != missing ]] || exit 0
+[[ $mode != nologfail ]] || exit 7
+if [[ $mode != stale ]]; then
+    while IFS= read -r source; do
+        source=${source%$'\r'}; source=${source#Z:}; source=${source//\\//}
+        out=${source/\/content\//\/game\/}
+        out=${out%/*}/${out##*/}_c
+        mkdir -p "${out%/*}"
+        printf 'new compiled output\n' > "$out"
+    done < "$list"
+fi
+if [[ $mode == mixed ]]; then
+    printf 'RESOURCE COMPILE ERROR: broken source\r\n1 compiled, 1 failed, 0 skipped\r\n' > "$log"
+else
+    printf '0 compiled, 5 failed\r\nOK: 1 compiled, 0 failed, 0 skipped\r\n' > "$log"
+fi
+[[ $mode != nonzero ]] || exit 7
+"#,
+        );
+        fs::set_permissions(&proton, fs::Permissions::from_mode(0o755)).unwrap();
+        put(&proton.with_file_name("fake proton.mode"), "success");
+        let source = root.join("content/citadel_addons/demo/panorama/layout/my file.vxml");
+        put(&source, "source");
+        let config = SdkConfig {
+            root: Some(root),
+            proton: Some(proton),
+            steam_root: Some(temp.path().join("steam")),
+            compat_data_path: Some(temp.path().join("prefix")),
+            retail_game_dir: Some(retail),
+            ..SdkConfig::default()
+        }
+        .resolve_with_env(|_| None)
+        .unwrap();
+        Self {
+            temp,
+            config,
+            source,
+        }
+    }
+
+    fn request(&self) -> CompileRequest {
+        CompileRequest {
+            addon: "demo".into(),
+            sources: vec![self.source.clone()],
+            ..CompileRequest::default()
+        }
+    }
+
+    fn mode(&self, mode: &str) {
+        put(&self.temp.path().join("fake proton.mode"), mode);
+    }
+
+    fn stamp(&self) {
+        let metadata =
+            fs::metadata(self.config.retail_game_dir.join("citadel/pak01_dir.vpk")).unwrap();
+        put(&self.config.root.join(".stage-stamp"), &format!("STAMP_VERSION=1\r\nCLIENT_VERSION=10\r\nSOURCE_REVISION=20\r\nPAK01_DIR_SIZE={}\r\nPAK01_DIR_MTIME={}\r\nPAK01_CHUNKS=2\r\nPROFILE=retail\r\nTOOLS_BIN=$(touch should-never-execute)\r\n", metadata.len(), metadata.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()));
+    }
+}
+
+#[test]
+fn precedence_and_home_defaults() {
+    let vars = [
+        ("HOME", "/home/test"),
+        ("CSDK_ROOT", "/root1"),
+        ("CSDK_NATIVE_ROOT", "/root2"),
+        ("PROTON", "/proton"),
+        ("STEAM_ROOT", "/steam"),
+        ("RC_COMPAT_DATA_PATH", "/prefix1"),
+        ("STEAM_COMPAT_DATA_PATH", "/prefix2"),
+        ("RC_LOG", "/rc.log"),
+    ];
+    let env = |key: &str| {
+        vars.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| OsString::from(v))
+    };
+    let default = SdkConfig::default().resolve_with_env(env).unwrap();
+    assert_eq!(default.root, Path::new("/root1"));
+    assert_eq!(default.proton, Path::new("/proton"));
+    assert_eq!(default.steam_root, Path::new("/steam"));
+    assert_eq!(default.compat_data_path, Path::new("/prefix1"));
+    assert_eq!(default.log_path.unwrap(), Path::new("/rc.log"));
+    let second = SdkConfig::default()
+        .resolve_with_env(|key| {
+            if ["CSDK_ROOT", "RC_COMPAT_DATA_PATH"].contains(&key) {
+                None
+            } else {
+                env(key)
+            }
+        })
+        .unwrap();
+    assert_eq!(second.root, Path::new("/root2"));
+    assert_eq!(second.compat_data_path, Path::new("/prefix2"));
+    let config = SdkConfig {
+        root: Some("/explicit".into()),
+        proton: Some("/explicit-proton".into()),
+        steam_root: Some("/explicit-steam".into()),
+        compat_data_path: Some("/explicit-prefix".into()),
+        log_path: Some("/explicit.log".into()),
+        ..SdkConfig::default()
+    }
+    .resolve_with_env(env)
+    .unwrap();
+    assert_eq!(config.root, Path::new("/explicit"));
+    assert_eq!(config.proton, Path::new("/explicit-proton"));
+    assert_eq!(config.steam_root, Path::new("/explicit-steam"));
+    assert_eq!(config.compat_data_path, Path::new("/explicit-prefix"));
+    let default = SdkConfig::default()
+        .resolve_with_env(|key| (key == "HOME").then(|| "/home/test".into()))
+        .unwrap();
+    assert_eq!(default.root, Path::new("/mnt/storage/csdk-native"));
+    assert_eq!(
+        default.proton,
+        Path::new("/home/test/.local/share/Steam/steamapps/common/Proton - Experimental/proton")
+    );
+    assert_eq!(default.compat_data_path, Path::new("/tmp/proton-csdk-rc"));
+}
+
+#[test]
+fn layouts_fallback_stamp_drift_and_staleness() {
+    let fixture = Fixture::new(true);
+    let initial = sdk::inspect(&fixture.config).unwrap();
+    assert_eq!(initial.layout, SdkLayout::Native);
+    assert_eq!(initial.freshness, Freshness::Current);
+    assert!(initial.stamp.is_none());
+    fixture.stamp();
+    let stamped = sdk::inspect(&fixture.config).unwrap();
+    assert!(stamped.ready);
+    assert!(stamped.diagnostics.is_empty());
+    assert_eq!(
+        stamped.stamp.unwrap().tools_bin.as_deref(),
+        Some("$(touch should-never-execute)")
+    );
+    put(
+        &fixture.config.retail_game_dir.join("citadel/pak01_dir.vpk"),
+        "drifted size",
+    );
+    let drift = sdk::inspect(&fixture.config).unwrap();
+    assert!(drift.ready);
+    assert_eq!(drift.diagnostics.len(), 1);
+    for text in [
+        "ClientVersion=11\nSourceRevision=20",
+        "ClientVersion=10\nSourceRevision=21",
+    ] {
+        put(
+            &fixture.config.retail_game_dir.join("citadel/steam.inf"),
+            text,
+        );
+        assert_eq!(
+            sdk::inspect(&fixture.config).unwrap().freshness,
+            Freshness::Stale
+        );
+    }
+    let mut config = fixture.config.clone();
+    config.skip_stamp_check = true;
+    let bypass = sdk::inspect(&config).unwrap();
+    assert!(bypass.ready);
+    assert_eq!(bypass.freshness, Freshness::Bypassed);
+    assert!(!bypass.diagnostics.is_empty());
+    let legacy = Fixture::new(false);
+    fs::remove_dir_all(legacy.config.retail_game_dir.parent().unwrap()).unwrap();
+    let status = sdk::inspect(&legacy.config).unwrap();
+    assert_eq!(status.layout, SdkLayout::Csdk12);
+    assert_eq!(status.freshness, Freshness::LegacyUnverified);
+    assert!(status.ready);
+}
+
+#[test]
+fn missing_dangling_unknown_and_retail_normalization() {
+    let fixture = Fixture::new(true);
+    let link = fixture.config.root.join("game/citadel/pak01_000.vpk");
+    fs::remove_file(&link).unwrap();
+    assert_eq!(
+        sdk::inspect(&fixture.config).unwrap().freshness,
+        Freshness::Stale
+    );
+    symlink("/no-such-pak", &link).unwrap();
+    assert_eq!(
+        sdk::inspect(&fixture.config).unwrap().freshness,
+        Freshness::Stale
+    );
+    fs::remove_file(&link).unwrap();
+    symlink(
+        fixture.config.retail_game_dir.join("citadel/pak01_000.vpk"),
+        link,
+    )
+    .unwrap();
+    symlink(
+        "/no-such-pak",
+        fixture.config.root.join("game/citadel/pak01_999.vpk"),
+    )
+    .unwrap();
+    assert_eq!(
+        sdk::inspect(&fixture.config).unwrap().freshness,
+        Freshness::Stale
+    );
+    put(&fixture.config.root.join(".stage-stamp"), "STAMP_VERSION=9");
+    assert_eq!(
+        sdk::inspect(&fixture.config).unwrap().freshness,
+        Freshness::Unknown
+    );
+    for path in [
+        fixture
+            .config
+            .retail_game_dir
+            .parent()
+            .unwrap()
+            .to_path_buf(),
+        fixture.config.retail_game_dir.clone(),
+        fixture.config.retail_game_dir.join("citadel"),
+    ] {
+        let config = SdkConfig {
+            retail_game_dir: Some(path),
+            ..SdkConfig::default()
+        }
+        .resolve_with_env(|key| (key == "HOME").then(|| "/home/test".into()))
+        .unwrap();
+        assert_eq!(config.retail_game_dir, fixture.config.retail_game_dir);
+    }
+}
+
+#[test]
+fn status_creates_nothing_and_does_not_fall_back_from_explicit_root() {
+    let fixture = Fixture::new(true);
+    let mut config = fixture.config.clone();
+    config.root = fixture.temp.path().join("missing-root");
+    config.proton = fixture.temp.path().join("missing-proton");
+    config.retail_game_dir = fixture.temp.path().join("missing-retail");
+    config.log_path = Some(fixture.temp.path().join("missing-logs/test.log"));
+    let before = fs::metadata(fixture.temp.path())
+        .unwrap()
+        .modified()
+        .unwrap();
+    let status = sdk::inspect(&config).unwrap();
+    assert_eq!(status.layout, SdkLayout::Missing);
+    assert!(!status.ready);
+    assert!(!config.root.exists());
+    assert!(!config.compat_data_path.exists());
+    assert!(!config.log_path.unwrap().parent().unwrap().exists());
+    assert_eq!(
+        before,
+        fs::metadata(fixture.temp.path())
+            .unwrap()
+            .modified()
+            .unwrap()
+    );
+}
+
+#[test]
+fn lexical_and_external_symlink_mapping() {
+    let fixture = Fixture::new(false);
+    let addon = fixture.config.root.join("content/citadel_addons/demo");
+    symlink(addon.join("panorama"), addon.join("linked")).unwrap();
+    let lexical = addon.join("linked/layout/my file.vxml");
+    assert_eq!(
+        sdk::map_source(&fixture.config, "demo", &lexical).unwrap(),
+        lexical
+    );
+    let external = fixture.temp.path().join("external-link");
+    symlink(&addon, &external).unwrap();
+    assert_eq!(
+        sdk::map_source(
+            &fixture.config,
+            "demo",
+            &external.join("panorama/layout/my file.vxml")
+        )
+        .unwrap(),
+        fixture.source
+    );
+    let moved = fixture.temp.path().join("real addon");
+    fs::rename(&addon, &moved).unwrap();
+    symlink(&moved, &addon).unwrap();
+    assert_eq!(
+        sdk::map_source(
+            &fixture.config,
+            "demo",
+            &moved.join("panorama/layout/my file.vxml")
+        )
+        .unwrap(),
+        fixture.source
+    );
+    assert_eq!(
+        sdk::map_source(&fixture.config, "demo", &fixture.source).unwrap(),
+        fixture.source
+    );
+}
+
+#[test]
+fn fake_launcher_success_and_report() {
+    for native in [true, false] {
+        let fixture = Fixture::new(native);
+        let console = fixture.config.root.join("game/citadel/console.log");
+        put(&console, "old engine log: 99 compiled, 0 failed");
+        let report = sdk::compile_resolved(&fixture.config, &fixture.request()).unwrap();
+        assert!(report.success(), "{report:?}");
+        assert_eq!(report.summary.unwrap().compiled, 1);
+        assert_eq!(report.compiled_paths.len(), 1);
+        assert!(report.log_path.is_file());
+        let filelist = fs::read_to_string(&report.filelist_path).unwrap();
+        assert!(filelist.ends_with("\r\n"));
+        assert!(filelist.contains("my file.vxml"));
+        let args = fs::read_to_string(fixture.temp.path().join("fake proton.args")).unwrap();
+        assert!(args.contains("-danger_mode_ignore_schema_mismatches"));
+        assert!(!args.contains("-consolelog"));
+        let env = fs::read_to_string(fixture.temp.path().join("fake proton.env")).unwrap();
+        assert!(env.contains(fixture.config.compat_data_path.to_str().unwrap()));
+        assert_eq!(
+            fs::read_to_string(console).unwrap(),
+            "old engine log: 99 compiled, 0 failed"
+        );
+    }
+}
+
+#[test]
+fn failures_and_stale_log_output_contamination() {
+    for (mode, code) in [
+        ("mixed", 1),
+        ("nonzero", 1),
+        ("missing", 2),
+        ("nologfail", 2),
+        ("stale", 1),
+    ] {
+        let mut fixture = Fixture::new(false);
+        fixture.mode(mode);
+        fixture.config.log_path = Some(fixture.temp.path().join("old.log"));
+        put(
+            fixture.config.log_path.as_ref().unwrap(),
+            "99 compiled, 0 failed",
+        );
+        let old_output = fixture
+            .config
+            .root
+            .join("game/citadel_addons/demo/panorama/layout/my file.vxml_c");
+        put(&old_output, "old output");
+        let report = sdk::compile_resolved(&fixture.config, &fixture.request()).unwrap();
+        assert_eq!(report.exit_code, code, "{mode}: {report:?}");
+        if ["missing", "nologfail", "stale"].contains(&mode) {
+            assert!(report.compiled_paths.is_empty());
+        }
+        if mode == "nonzero" {
+            assert_eq!(report.process.code, Some(7));
+        }
+    }
+}
+
+#[test]
+fn dotted_addon_names_compile() {
+    for addon in ["demo.v1", ".demo", "demo..v1", "demo.", "..."] {
+        let fixture = Fixture::new(false);
+        let source = fixture
+            .config
+            .root
+            .join("content/citadel_addons")
+            .join(addon)
+            .join("test.vxml");
+        put(&source, "source");
+        let report = sdk::compile_resolved(
+            &fixture.config,
+            &CompileRequest {
+                addon: addon.into(),
+                sources: vec![source],
+                ..CompileRequest::default()
+            },
+        )
+        .unwrap();
+        assert!(report.success(), "{addon}: {report:?}");
+        assert_eq!(
+            report.compiled_paths,
+            vec![fixture
+                .config
+                .root
+                .join("game/citadel_addons")
+                .join(addon)
+                .join("test.vxml_c")]
+        );
+    }
+}
+
+#[test]
+fn rejected_requests_do_not_mutate_or_launch() {
+    let mut fixture = Fixture::new(false);
+    let mut invalid = vec![];
+    for addon in [
+        "",
+        ".",
+        "..",
+        "../unsafe",
+        "a/b",
+        "a\\b",
+        "/absolute",
+        "a b",
+    ] {
+        let mut request = fixture.request();
+        request.addon = addon.into();
+        request.clean = true;
+        invalid.push(request);
+    }
+    let mut request = fixture.request();
+    request.sources.clear();
+    invalid.push(request);
+    let mut request = fixture.request();
+    request.sources.push(fixture.source.clone());
+    invalid.push(request);
+    let mut request = fixture.request();
+    request.extra_args = vec!["-consolelog".into()];
+    invalid.push(request);
+    let mut request = fixture.request();
+    request.sources.push(fixture.temp.path().join("missing"));
+    invalid.push(request);
+    for request in invalid {
+        assert!(sdk::compile_resolved(&fixture.config, &request).is_err());
+    }
+    fixture.config.log_path = Some(fixture.config.root.join("game/citadel/console.log"));
+    assert!(sdk::compile_resolved(&fixture.config, &fixture.request()).is_err());
+    fixture.config.log_path = Some(fixture.temp.path().join("link.log"));
+    symlink(&fixture.source, fixture.config.log_path.as_ref().unwrap()).unwrap();
+    assert!(sdk::compile_resolved(&fixture.config, &fixture.request()).is_err());
+    fixture.config.log_path = None;
+    let out = fixture.config.root.join("game/citadel_addons/demo");
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    symlink(fixture.temp.path(), out).unwrap();
+    assert!(sdk::compile_resolved(&fixture.config, &fixture.request()).is_err());
+    assert!(!fixture.config.compat_data_path.exists());
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
+    assert_eq!(fs::read_to_string(&fixture.source).unwrap(), "source");
+}
+
+#[test]
+fn clean_removes_only_expected_old_output_and_crlf_filelist() {
+    let fixture = Fixture::new(false);
+    fixture.mode("missing");
+    let out = fixture
+        .config
+        .root
+        .join("game/citadel_addons/demo/panorama/layout/my file.vxml_c");
+    put(&out, "old");
+    let unrelated = out.with_file_name("unrelated.vxml_c");
+    put(&unrelated, "keep");
+    let list = fixture.temp.path().join("input.txt");
+    put(&list, &format!("{}\r\n\r\n", fixture.source.display()));
+    let mut request = fixture.request();
+    request.sources = sdk::read_filelist(&list).unwrap();
+    request.clean = true;
+    assert_eq!(request.sources, vec![fixture.source.clone()]);
+    let report = sdk::compile_resolved(&fixture.config, &request).unwrap();
+    assert_eq!(report.exit_code, 2);
+    assert!(!out.exists());
+    assert!(unrelated.exists());
+}
+
+#[test]
+fn stale_native_and_log_source_conflict_fail_before_mutation() {
+    let mut fixture = Fixture::new(true);
+    put(
+        &fixture.config.root.join("game/citadel/steam.inf"),
+        "ClientVersion=9\nSourceRevision=20",
+    );
+    assert!(sdk::compile_resolved(&fixture.config, &fixture.request()).is_err());
+    assert!(!fixture.config.compat_data_path.exists());
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
+    fixture.config.skip_stamp_check = true;
+    let source = fixture.source.with_extension("log");
+    put(&source, "source log asset");
+    fixture.config.log_path = Some(source.clone());
+    let mut request = fixture.request();
+    request.sources = vec![source.clone()];
+    assert!(sdk::compile_resolved(&fixture.config, &request).is_err());
+    assert_eq!(fs::read_to_string(source).unwrap(), "source log asset");
+    assert!(!fixture.config.compat_data_path.exists());
+}
+
+#[test]
+fn map_cleanup_uses_lowercase_vpk_output() {
+    let fixture = Fixture::new(false);
+    fixture.mode("missing");
+    let source = fixture
+        .config
+        .root
+        .join("content/citadel_addons/demo/maps/Test_Map.vmap");
+    put(&source, "map source");
+    let output = fixture
+        .config
+        .root
+        .join("game/citadel_addons/demo/maps/test_map.vpk");
+    put(&output, "old map");
+    let request = CompileRequest {
+        addon: "demo".into(),
+        sources: vec![source],
+        clean: true,
+        ..CompileRequest::default()
+    };
+    assert_eq!(
+        sdk::compile_resolved(&fixture.config, &request)
+            .unwrap()
+            .exit_code,
+        2
+    );
+    assert!(!output.exists());
+}

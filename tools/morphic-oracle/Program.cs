@@ -54,6 +54,7 @@ internal static class Program
             {
                 "generate" => Generate(args[1..]),
                 "extract"  => Extract(args[1..]),
+                "decompile" => Decompile(args[1..]),
                 "survey"   => Survey(args[1..]),
                 "model"    => ModelExport(args[1..]),
                 "kv3-dump" => Kv3Dump(args[1..]),
@@ -1338,17 +1339,35 @@ internal static class Program
             return Fail("panorama: expected `decompile`");
         }
 
+        return Decompile(args[1..], requireOutput: false);
+    }
+
+    private static int Decompile(string[] args, bool requireOutput = true)
+    {
         string? vpk = null, entry = null, file = null, outPath = null;
-        for (var i = 1; i < args.Length; i++)
+        for (var i = 0; i < args.Length; i++)
         {
+            if (i + 1 >= args.Length)
+            {
+                return Fail($"decompile: missing value for {args[i]}");
+            }
             switch (args[i])
             {
                 case "--vpk":   vpk     = args[++i]; break;
                 case "--entry": entry   = args[++i]; break;
                 case "--file":  file    = args[++i]; break;
                 case "--out":   outPath = args[++i]; break;
-                default: return Fail($"panorama decompile: unknown flag {args[i]}");
+                default: return Fail($"decompile: unknown flag {args[i]}");
             }
+        }
+
+        if (requireOutput && outPath is null)
+        {
+            return Fail("decompile: --out FILE is required");
+        }
+        if (file is not null && (vpk is not null || entry is not null))
+        {
+            return Fail("decompile: choose --file or --vpk with --entry");
         }
 
         byte[] data;
@@ -1369,7 +1388,7 @@ internal static class Program
         }
         else
         {
-            return Fail("panorama decompile: pass --file FILE or (--vpk PAK --entry PATH)");
+            return Fail("decompile: pass --file FILE or (--vpk PAK --entry PATH)");
         }
 
         using var resource = new Resource { FileName = name };
@@ -1377,7 +1396,8 @@ internal static class Program
         resource.Read(ms);
 
         var content = FileExtract.Extract(resource, fileLoader: null);
-        var bytes = content.Data;
+        var bytes = content.Data
+            ?? throw new InvalidOperationException("decompile: resource has no primary output");
 
         if (outPath is not null)
         {
@@ -1396,6 +1416,7 @@ internal static class Program
         Console.WriteLine("usage:");
         Console.WriteLine("  morphic-oracle generate --fixtures DIR [--force]");
         Console.WriteLine("  morphic-oracle extract  --vpk PATH --entry NAME --out DIR");
+        Console.WriteLine("  morphic-oracle decompile (--vpk PAK --entry PATH | --file FILE) --out FILE");
         Console.WriteLine("  morphic-oracle survey   --vpk PATH --out CSV");
         Console.WriteLine("  morphic-oracle model    --vpk PATH --entry NAME [--base PATH] --out GLB [--no-materials]");
         Console.WriteLine("  morphic-oracle kv3-dump --vpk PATH --entry NAME --block FOURCC [--nth N] --out JSON [--raw KV3BIN]");

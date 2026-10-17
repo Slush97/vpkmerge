@@ -61,6 +61,8 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Inspect an SDK or compile staged addon sources through Proton.
+    Sdk(SdkCmd),
     /// Route entries from one VPK into N output VPKs by path predicate.
     Split(SplitCmd),
 
@@ -1986,9 +1988,158 @@ impl From<PortraitInfo> for ManifestEntry {
     }
 }
 
+#[derive(Args)]
+struct SdkCmd {
+    #[command(subcommand)]
+    command: SdkCommand,
+}
+
+#[derive(Subcommand)]
+enum SdkCommand {
+    /// Resolve paths and check freshness without creating files.
+    Status(SdkOptions),
+    /// Compile Linux source paths already staged in an SDK addon.
+    Rc(SdkRcCmd),
+}
+
+#[derive(Args)]
+struct SdkOptions {
+    #[arg(long, alias = "root")]
+    csdk_root: Option<PathBuf>,
+    #[arg(long)]
+    proton: Option<PathBuf>,
+    #[arg(long, alias = "compat-data-path")]
+    proton_prefix: Option<PathBuf>,
+    #[arg(long)]
+    steam_root: Option<PathBuf>,
+    #[arg(long)]
+    retail_game_dir: Option<PathBuf>,
+    #[arg(long, alias = "log-path")]
+    log: Option<PathBuf>,
+    #[arg(long)]
+    skip_stamp_check: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+impl SdkOptions {
+    fn config(&self) -> vpkmerge_core::sdk::SdkConfig {
+        vpkmerge_core::sdk::SdkConfig {
+            root: self.csdk_root.clone(),
+            proton: self.proton.clone(),
+            steam_root: self.steam_root.clone(),
+            compat_data_path: self.proton_prefix.clone(),
+            retail_game_dir: self.retail_game_dir.clone(),
+            log_path: self.log.clone(),
+            skip_stamp_check: self.skip_stamp_check.then_some(true),
+        }
+    }
+}
+
+#[derive(Args)]
+struct SdkRcCmd {
+    #[command(flatten)]
+    options: SdkOptions,
+    addon: String,
+    #[arg(conflicts_with = "filelist")]
+    sources: Vec<PathBuf>,
+    /// UTF-8 file with one Linux source path per line (LF or CRLF).
+    #[arg(long)]
+    filelist: Option<PathBuf>,
+    /// One extra RC argument per occurrence; use --extra-arg=-flag.
+    #[arg(long, allow_hyphen_values = true)]
+    extra_arg: Vec<String>,
+    /// Remove expected outputs before compiling (also `RC_CLEAN=1`).
+    #[arg(long)]
+    clean: bool,
+}
+
+fn run_sdk(args: &SdkCmd) -> Result<()> {
+    use vpkmerge_core::sdk;
+    let (json, result): (bool, Result<i32>) = match &args.command {
+        SdkCommand::Status(options) => (
+            options.json,
+            (|| {
+                let status = sdk::status(&options.config())?;
+                if options.json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!(
+                        "SDK: {} ({:?}, {:?}); ready: {}",
+                        status.config.root.display(),
+                        status.layout,
+                        status.freshness,
+                        status.ready
+                    );
+                    for diagnostic in &status.diagnostics {
+                        eprintln!("{:?}: {}", diagnostic.level, diagnostic.message);
+                    }
+                }
+                Ok(0)
+            })(),
+        ),
+        SdkCommand::Rc(args) => (
+            args.options.json,
+            (|| {
+                let sources = args
+                    .filelist
+                    .as_ref()
+                    .map_or_else(|| Ok(args.sources.clone()), |p| sdk::read_filelist(p))?;
+                let config = args.options.config().resolve()?;
+                if let (Some(filelist), Some(log)) = (&args.filelist, &config.log_path) {
+                    anyhow::ensure!(
+                        std::fs::canonicalize(log).ok() != Some(std::fs::canonicalize(filelist)?),
+                        "RC log conflicts with input filelist"
+                    );
+                }
+                let report = sdk::compile_resolved(
+                    &config,
+                    &sdk::CompileRequest {
+                        addon: args.addon.clone(),
+                        sources,
+                        extra_args: args.extra_arg.clone(),
+                        clean: args.clean || std::env::var("RC_CLEAN").is_ok_and(|v| v == "1"),
+                    },
+                )?;
+                if args.options.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    for diagnostic in &report.diagnostics {
+                        eprintln!("{:?}: {}", diagnostic.level, diagnostic.message);
+                    }
+                    if let Some(summary) = report.summary {
+                        eprintln!(
+                            "rc: {} compiled, {} failed (log: {})",
+                            summary.compiled,
+                            summary.failed,
+                            report.log_path.display()
+                        );
+                    } else {
+                        eprintln!("rc: no summary (log: {})", report.log_path.display());
+                    }
+                }
+                Ok(report.exit_code)
+            })(),
+        ),
+    };
+    match result {
+        Ok(0) => Ok(()),
+        Ok(code) => std::process::exit(code),
+        Err(error) if json => {
+            println!(
+                "{}",
+                serde_json::json!({"error": format!("{error:#}"), "exit_code": 1})
+            );
+            std::process::exit(1)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Some(Command::Sdk(args)) => run_sdk(&args),
         Some(Command::Split(args)) => run_split(args),
         Some(Command::Portrait(args)) => run_portrait(args),
         Some(Command::Model(args)) => run_model(args),

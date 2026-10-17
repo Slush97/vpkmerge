@@ -39,7 +39,7 @@ malformed-input runs must produce no new VPK and preserve prior builds.
 Keep the CSDK12 hero default and hero postprocessing gates. The legacy particle
 relabel remains until its explicit-retail wrapper migration is verified; the exact
 preserved vanilla source now recompiles successfully. No engine verification was
-performed. Host evidence arrived in the 00:04 WORKLOG notice during final review.
+performed. Host evidence arrived during final review.
 The driver source records the required read-only lock and four environment values;
 the logs do not independently attest the host's live lock descriptor. Actual nested
 entry-point and malformed-input packing evidence is still required for full acceptance.

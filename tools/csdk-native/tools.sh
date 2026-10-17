@@ -6,7 +6,7 @@
 # $NETCON_PORT, bound on every interface like VConsole and the game port;
 # output goes to game/citadel/console.log.
 # HOST=1 drops -clientonly so the engine can host a local map (map new_player_basics).
-# Untested opt-ins (static evidence in WORKLOG.md, S1-f):
+# Untested opt-ins (from static analysis of the engine DLLs, build 6793):
 #   CSDK_USRLOCAL=DIR  user settings go to DIR, not Steam userdata: engine2 reads
 #                      the env var USRLOCAL<mod> before asking Steam.
 #   CSDK_LAN_ONLY=1    -ip 127.0.0.1 +sv_lan 1: a HOST=1 server reports 127.0.0.1

@@ -341,32 +341,56 @@ inspection for pipeline correctness.
 
 ## Resourcecompiler Launch
 
-The CSDK compiler worked through Proton using:
+Use the shared SDK runner for current builds. Sources must already be staged
+under the selected addon's content tree:
 
 ```sh
-STEAM_COMPAT_DATA_PATH=/tmp/proton-vpkmerge-rc \
-STEAM_COMPAT_CLIENT_INSTALL_PATH=/home/esoc/.local/share/Steam \
-SteamAppId=1422450 SteamGameId=1422450 VPROJECT=1 \
-"/home/esoc/.local/share/Steam/steamapps/common/Proton - Experimental/proton" run resourcecompiler.exe \
-  -game citadel -addon <addon> -fshallow -nop4 -v -consoleapp -consolelog -condebug -toconsole \
-  -danger_mode_ignore_schema_mismatches \
-  -filelist Z:\\tmp\\filelist.txt
+cargo build -p vpkmerge-cli
+export CSDK_ROOT=/mnt/storage/csdk-native-wf
+export CSDK_NATIVE_ROOT="$CSDK_ROOT"
+export RC_COMPAT_DATA_PATH=/mnt/storage/proton-csdk-wf
+export STEAM_COMPAT_DATA_PATH="$RC_COMPAT_DATA_PATH"
+target/debug/vpkmerge sdk status --json
+(
+  flock -x 9
+  timeout 900 target/debug/vpkmerge sdk rc soul_probe \
+    "$CSDK_ROOT/content/citadel_addons/soul_probe/models/props_gameplay/soul_container/soul_container.vmdl" \
+    --clean --json
+) 9</mnt/storage/.csdk-wf-rc.lock
 ```
 
-Run from:
+The shared lock must cover the entire outer Python, Rust or MCP invocation too,
+including its nested compiler calls. This recipe requires an environment where
+Proton RC can run; it does not bypass sandbox restrictions.
 
-```text
-/home/esoc/csdk12/Reduced_CSDK_12/game/bin_tools/win64
-```
+The runner chooses an absolute Wine executable path and compiler working directory,
+passes `-game citadel` and the schema-mismatch flag, and writes a unique log and
+filelist instead of touching `console.log`. Override with `--log` / `RC_LOG`.
+Exit 0 requires a successful process, a zero-failure summary and fresh expected
+outputs; exit 1 is failure and exit 2 is missing summary. Inspect the returned
+diagnostics and compiled paths before packing. Outputs mirror content paths under
+`game/citadel_addons/<addon>`.
 
-Important details:
+Default root is `/mnt/storage/csdk-native`, overridden by `--csdk-root`, then
+`CSDK_ROOT`, then `CSDK_NATIVE_ROOT`. Prefix precedence is `--proton-prefix`,
+`RC_COMPAT_DATA_PATH`, `STEAM_COMPAT_DATA_PATH`, then `/tmp/proton-csdk-rc`.
+`--proton` and `--steam-root` override `PROTON` and `STEAM_ROOT`.
+Native stages require current stamp/build/link checks. Legacy CSDK12 layout is
+recognized but reported as unverified.
 
-- Use `-game citadel`, not an absolute `gameinfo.gi` path.
-- Keep command-line options before input files/filelists.
-- `-danger_mode_ignore_schema_mismatches` is currently required; otherwise the
-  tool aborts on the `ParticleFloatType_t` schema mismatch before compiling.
-- Absolute source paths under `content/citadel_addons/<addon>` compile to
-  matching output under `game/citadel_addons/<addon>`.
+The earlier oracle captures in this document came from
+`/home/esoc/csdk12/Reduced_CSDK_12/game/bin_tools/win64`. Their CSDK12 provenance
+is unchanged; they do not establish acceptance of the migrated retail runner.
+Stage 2 fake-launcher tests cover Rust/Python staging, failure handling and packing.
+Real migrated soul GLB acceptance remains pending after sandbox RC startup failures
+before asset diagnostics. Later host SDK CLI runs compiled the preserved vanilla
+particle and OBJ control; the particle's DATA/RERL match the donor byte-for-byte.
+Retail DMX reached the loader and failed. Hero defaults, the legacy particle
+relabel and hero postprocessing remain in place; actual consumer acceptance and
+the explicit-retail particle wrapper migration are still outstanding.
+Equivalent host RC commands do not prove the Rust consumer's nested launch or
+real-output packaging. The [host acceptance record](../tools/csdk-native/probes/integration/RESULTS.md)
+separates retained smoke evidence from the outstanding migrated workflows.
 
 ## Required Content Layout
 

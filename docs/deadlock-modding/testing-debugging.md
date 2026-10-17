@@ -40,8 +40,16 @@ Not every resource class reloads the same way:
   refreshed with `mat_reloadallmaterials`.
 - Particle graphs, models, and archive membership commonly need a map change or
   game restart.
-- Retail Deadlock has historically ignored `-netconport`, so do not design a
-  critical workflow around a TCP console without retesting the current build.
+- The retail runtime in tools mode supports `-netconport` (the local wrapper
+  defaults to 29009). This does not establish support in an ordinary retail launch.
+  Netcon and VConsole (default 29000) bind all interfaces. `CSDK_LAN_ONLY=1`
+  passes `-ip 127.0.0.1 +sv_lan 1`; it does not make those listeners or the game
+  socket on 27015 bind loopback. These findings are for build 6793;
+  the new isolation flags remain runtime-untested.
+- Static inspection found netcon `-netconpassword` support with a client
+  `PASS <password>` handshake. The current console helpers do not send that
+  handshake, and VConsole authentication is not established. Default console
+  listeners have no configured authentication; do not treat LAN mode as isolation.
 
 Use a one-key in-game bind for reload commands when socket automation is
 unavailable.

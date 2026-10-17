@@ -12,6 +12,7 @@ Rust Cargo workspace:
 vpkmerge-core/        pure-Rust merge engine (lib, v0.6.0)
   src/lib.rs          public API: inspect / detect_conflicts / merge / split
 vpkmerge-cli/         CLI binary `vpkmerge` on top of core (v0.5.0)
+  sdk status|rc       shared SDK discovery, freshness checks and compilation
 vpkmerge-mcp/         local MCP server `vpkmerge-mcp` on top of core (stdio, rmcp)
 gui/
   src/                Vue 3 + Vite + Tailwind 4 frontend
@@ -79,6 +80,39 @@ vpkmerge <output_dir.vpk> <in1_dir.vpk> <in2_dir.vpk> [more...] [flags]
 
 Chunked inputs (`*_dir.vpk` + `*_000.vpk`, `*_001.vpk`, ...): pass only the `_dir.vpk`. Chunk files are read automatically when they sit alongside.
 
+SDK compilation uses `vpkmerge_core::sdk`; Python builders call the same CLI via
+`tools/sdk_compile.py`. Status is read-only:
+
+```bash
+vpkmerge sdk status --json
+vpkmerge sdk rc my_addon /absolute/sdk/content/citadel_addons/my_addon/models/probe.vmdl --json
+```
+
+Root precedence: `--csdk-root` > `CSDK_ROOT` > `CSDK_NATIVE_ROOT` >
+`/mnt/storage/csdk-native`. Native `game/bin/win64` and legacy
+`game/bin_tools/win64` layouts are recognized; legacy is `legacy_unverified`.
+Panorama and soul builders share that default. Hero builders retain
+`~/csdk12/Reduced_CSDK_12` until retail DMX acceptance; explicit root overrides
+also support particle experiments without changing the hero default. Host RC
+recompiled the preserved vanilla particle source with matching DATA/RERL payloads.
+The legacy particle relabel remains until its explicit-retail wrapper migration
+is verified; the decompiler labels the preserved source format `vrfunknown`.
+`--proton`, `--steam-root` and `--proton-prefix` override `PROTON`, `STEAM_ROOT`
+and prefix resolution (`RC_COMPAT_DATA_PATH` > `STEAM_COMPAT_DATA_PATH` >
+`/tmp/proton-csdk-rc`). Proton/Steam defaults are relative to the caller's home.
+
+Native stages check `.stage-stamp` against retail build/revision and pak links;
+unstamped stages fall back to copied `steam.inf`. Missing, unknown or stale native
+data blocks compilation; same-build pak stat drift warns. Restaging is explicit.
+`--skip-stamp-check` / `CSDK_SKIP_STAMP_CHECK=1` warns when bypassing the gate;
+MCP never permits this bypass. Each run retains its log and filelist under
+`game/citadel/logs`, or beside `--log` / `RC_LOG`; it never uses `console.log`.
+Logs are not pruned. `--filelist` accepts Linux source paths, `--extra-arg=-flag`
+is repeatable, and `--clean` / `RC_CLEAN=1` removes expected outputs first.
+JSON reports include process status, summary, diagnostics and fresh compiled paths.
+Exit 0 requires a successful process, zero failed assets and fresh expected output;
+exit 1 reports failure, exit 2 a missing summary. Failed runs must never be packed.
+
 ## GUI
 
 Tauri v2 desktop app: drag-and-drop file input, visual conflict resolver, reorderable mod priority, custom title bar (`decorations: false`).
@@ -117,7 +151,7 @@ vpkmerge-mcp/src/
   server.rs    rmcp glue: tool names, model-facing descriptions, spawn_blocking
 ```
 
-19 tools. Read-only: `game_status`, `list_heroes`, `browse_sounds`, `browse_textures`,
+21 tools. Read-only: `sdk_status`, `game_status`, `list_heroes`, `browse_sounds`, `browse_textures`,
 `inspect_mod`, `search_docs`, `read_doc`, the painting pair `list_hero_textures` and
 `map_texture_regions` (see "Hero texture painting" below), and the preview trio: `preview_hero` (skinned,
 textured `.glb` opening in the menu pose, in `<staging>/.previews`, newest 5 kept),
@@ -126,12 +160,19 @@ newest 40 kept). Clips come from the model plus the loose `clips/*.vnmclip_c` be
 (`vpkmerge_core::model::{hero_preview_clips, export_hero_preview, export_hero_clip}`);
 additive clips are not listed. Build to staging: `swap_hero_sound`,
 `swap_sound_clip`, `make_sound_louder`, `replace_textures`, `recolor_hero_vfx`,
-`merge_mods`. Install: `open_in_grimoire` launches Grimoire (`GRIMOIRE_BIN`, PATH, or
+`merge_mods`, `compile_assets`. Install: `open_in_grimoire` launches Grimoire (`GRIMOIRE_BIN`, PATH, or
 the platform install dir) with the VPK as an argument; Grimoire's import dialog does
 the rest after the user confirms.
 
 - **Staging only.** Build tools write `<VPKMERGE_STAGING_DIR>/<slug>_dir.vpk` and
   return the path. Nothing writes to `citadel/addons`; installing goes through Grimoire.
+  Compilation additionally writes dedicated SDK `content/citadel_addons/mcp_*`
+  and `game/citadel_addons/mcp_*` directories. `compile_assets` copies a regular-file
+  source tree and compiles selected relative paths; its VPK, log and report live in
+  `<staging>/<new-name>/`. After successful compilation, all regular outputs from
+  the unique, initially empty game addon are packed, including generated dependencies.
+  Source/destination symlinks, traversal, existing output names and raw compiler
+  options are refused. Call `sdk_status`, `compile_assets`, then `inspect_mod`.
 - **Tool logic lives in `tools.rs` on `Engine`**, not in `server.rs`. Add a tool by
   adding a method + param/result types there, then a thin `#[tool]` wrapper. The doc
   comments on those types are the JSON-schema descriptions the model reads.

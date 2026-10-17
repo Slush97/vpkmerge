@@ -9,13 +9,14 @@ use rmcp::{tool, tool_handler, tool_router, Json, ServerHandler};
 
 use crate::config::Config;
 use crate::tools::{
-    BrowseSoundsParams, BrowseTexturesParams, DocSearch, Engine, GameStatus, GrimoireHandoff,
-    HeroAnimationClip, HeroAnimations, HeroAnimationsParams, HeroList, HeroPreview, HeroSoundSwap,
-    HeroTextureList, InspectModParams, ListHeroTexturesParams, ListHeroesParams, LouderParams,
-    LouderSound, MapTextureRegionsParams, MergeModsParams, MergedMod, ModInspection,
-    OpenInGrimoireParams, PreviewAnimationParams, PreviewHeroParams, ReadDocParams,
-    RecolorVfxParams, ReplaceTexturesParams, SearchDocsParams, SoundClipSwap, SoundList,
-    SwapHeroSoundParams, SwapSoundClipParams, TextureList, TextureMod, TextureRegions, VfxRecolor,
+    BrowseSoundsParams, BrowseTexturesParams, CompileAssetsParams, CompiledAssets, DocSearch,
+    Engine, GameStatus, GrimoireHandoff, HeroAnimationClip, HeroAnimations, HeroAnimationsParams,
+    HeroList, HeroPreview, HeroSoundSwap, HeroTextureList, InspectModParams,
+    ListHeroTexturesParams, ListHeroesParams, LouderParams, LouderSound, MapTextureRegionsParams,
+    MergeModsParams, MergedMod, ModInspection, OpenInGrimoireParams, PreviewAnimationParams,
+    PreviewHeroParams, ReadDocParams, RecolorVfxParams, ReplaceTexturesParams, SdkStatus,
+    SearchDocsParams, SoundClipSwap, SoundList, SwapHeroSoundParams, SwapSoundClipParams,
+    TextureList, TextureMod, TextureRegions, VfxRecolor,
 };
 
 const INSTRUCTIONS: &str = "\
@@ -23,6 +24,10 @@ Deadlock modding tools. They read the user's local Deadlock install and build mo
 VPK files) into a staging folder. They never install anything into the game.
 
 Workflow:
+For authored assets, call sdk_status first, then compile_assets with sourceTree, relative \
+sources and an unused name. It copies sources into fresh configured SDK addon directories \
+and retains logs, reports and the VPK in staging. Call inspect_mod with the returned vpk. \
+Configure CSDK_ROOT, PROTON and RC_COMPAT_DATA_PATH on the server; stale stages need restaging.
 1. Discover first, never guess names. list_heroes translates hero names. browse_sounds, \
 browse_textures and list_hero_textures return the exact `event` and `path` values the build \
 tools need.
@@ -79,6 +84,25 @@ impl Server {
 
 #[tool_router]
 impl Server {
+    #[tool(
+        description = "Discover the configured SDK root, layout, profile, stamp, freshness and RC/Proton readiness without creating files or requiring a game pak. Call before compile_assets.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn sdk_status(&self) -> Result<Json<SdkStatus>, String> {
+        self.run(Engine::sdk_status).await.map(Json)
+    }
+
+    #[tool(
+        description = "Compile selected relative sources from a source tree using the configured SDK. Copies dependencies into fresh stage addon directories and packs only successful fresh outputs into a new staging VPK. Retains this run's log and report. No raw compiler flags or output roots. Call sdk_status first and inspect_mod on success.",
+        annotations(destructive_hint = false, open_world_hint = false)
+    )]
+    async fn compile_assets(
+        &self,
+        Parameters(p): Parameters<CompileAssetsParams>,
+    ) -> Result<Json<CompiledAssets>, String> {
+        self.run(move |e| e.compile_assets(&p)).await.map(Json)
+    }
+
     #[tool(
         description = "Report whether the Deadlock install was found, where built mods are \
             staged, which addon slots (pakNN_dir.vpk) are installed, and the next free slot. \

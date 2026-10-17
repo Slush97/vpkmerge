@@ -21,6 +21,16 @@ impl Host {
             .env_remove("DEADLOCK_GAME_DIR")
             .env_remove("VPKMERGE_DOCS_DIRS")
             .env_remove("XDG_DATA_HOME")
+            .env_remove("CSDK_NATIVE_ROOT")
+            .env_remove("CSDK_SKIP_STAMP_CHECK")
+            .env_remove("RC_LOG")
+            .env_remove("RC_EXTRA")
+            .env_remove("RC_CLEAN")
+            .env_remove("STEAM_COMPAT_DATA_PATH")
+            .env("CSDK_ROOT", home.join("missing-sdk"))
+            .env("PROTON", home.join("missing-proton"))
+            .env("STEAM_ROOT", home.join("steam"))
+            .env("RC_COMPAT_DATA_PATH", home.join("prefix"))
             .env("HOME", home)
             .env("VPKMERGE_STAGING_DIR", home.join("staging"))
             .stdin(Stdio::piped())
@@ -107,6 +117,7 @@ fn serves_tools_docs_and_recoverable_errors() {
         [
             "browse_sounds",
             "browse_textures",
+            "compile_assets",
             "game_status",
             "inspect_mod",
             "list_hero_animations",
@@ -121,6 +132,7 @@ fn serves_tools_docs_and_recoverable_errors() {
             "read_doc",
             "recolor_hero_vfx",
             "replace_textures",
+            "sdk_status",
             "search_docs",
             "swap_hero_sound",
             "swap_sound_clip",
@@ -129,6 +141,16 @@ fn serves_tools_docs_and_recoverable_errors() {
     for tool in tools["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["type"], "object", "{}", tool["name"]);
         assert!(!tool["description"].as_str().unwrap().is_empty());
+        if tool["name"] == "sdk_status" {
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        }
+        if tool["name"] == "compile_assets" {
+            assert_eq!(tool["annotations"]["destructiveHint"], false);
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            for field in ["sourceTree", "sources", "name"] {
+                assert!(tool["inputSchema"]["properties"][field]["description"].is_string());
+            }
+        }
         // Hosts ask the user before tools that do not rule these out. Every tool
         // here is local, and the ones that write only add files.
         let hints = &tool["annotations"];
@@ -172,4 +194,153 @@ fn serves_tools_docs_and_recoverable_errors() {
         .unwrap()
         .contains("DEADLOCK_GAME_DIR"));
     assert!(status["stagingDir"].as_str().unwrap().ends_with("staging"));
+}
+
+#[test]
+fn sdk_status_and_compile_errors_are_read_only_without_configuration() {
+    let home = tempfile::tempdir().unwrap();
+    let mut host = Host::start(home.path());
+    let status = host.call("sdk_status", &json!({}));
+    assert_eq!(status["structuredContent"]["sdk"]["layout"], "missing");
+    assert_eq!(status["structuredContent"]["sdk"]["ready"], false);
+    assert!(!home.path().join("staging").exists());
+    assert!(!home.path().join("prefix").exists());
+    let failed = host.call(
+        "compile_assets",
+        &json!({
+            "sourceTree": home.path().join("missing-source"), "sources": ["x.vxml"], "name": "test"
+        }),
+    );
+    assert_eq!(failed["isError"], true);
+    let error = failed["content"][0]["text"].as_str().unwrap();
+    assert!(error.contains("sdk_status") && error.contains("compile_assets"));
+    std::fs::create_dir(home.path().join("source")).unwrap();
+    std::fs::write(home.path().join("source/x.vxml"), "source").unwrap();
+    for sources in [json!([]), json!(["../x.vxml"]), json!(["x.vxml"])] {
+        let failed = host.call(
+            "compile_assets",
+            &json!({
+                "sourceTree": home.path().join("source"), "sources": sources, "name": "test"
+            }),
+        );
+        assert_eq!(failed["isError"], true);
+        let error = failed["content"][0]["text"].as_str().unwrap();
+        assert!(error.contains("sdk_status") && error.contains("compile_assets"));
+    }
+    assert!(!home.path().join("staging").exists());
+    assert!(!home.path().join("prefix").exists());
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn compile_packs_generated_dependencies_and_rejects_unsafe_outputs() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    for directory in [
+        "missing-sdk/game/bin_tools/win64",
+        "missing-sdk/game/citadel",
+        "source/models",
+        "outside",
+    ] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    fs::write(
+        root.join("missing-sdk/game/bin_tools/win64/resourcecompiler.exe"),
+        "fake",
+    )
+    .unwrap();
+    fs::write(root.join("missing-sdk/game/citadel/gameinfo.gi"), "fake").unwrap();
+    fs::write(root.join("source/models/test.vmdl"), "source").unwrap();
+    fs::write(root.join("outside/sentinel"), "preserved").unwrap();
+    let launcher = root.join("missing-proton");
+    fs::write(
+        &launcher,
+        r#"#!/bin/bash
+set -eu
+shift 2
+while (($#)); do
+    case "$1" in
+        -con_logfile) log=${2#Z:}; log=${log//\\//}; shift 2;;
+        -filelist) list=${2#Z:}; list=${list//\\//}; shift 2;;
+        *) shift;;
+    esac
+done
+IFS= read -r source < "$list"
+source=${source%$'\r'}; source=${source#Z:}; source=${source//\\//}
+out=${source/\/content\//\/game\/}_c
+addon=${out%/models/*}
+test -z "$(ls -A "$addon")"
+mkdir -p "${out%/*}"
+printf 'models/generated.vmesh_c' > "$out"
+printf 'generated mesh' > "${out%/*}/generated.vmesh_c"
+mode=$(<"$0.mode")
+case "$mode" in
+    fail) printf '2 compiled, 1 failed\n' > "$log"; exit 1;;
+    missing) printf 'no summary\n' > "$log"; exit 0;;
+    file_link) ln -s "${0%/*}/outside/sentinel" "$addon/link.vmesh_c";;
+    directory_link) ln -s "${0%/*}/outside" "$addon/escape";;
+    root_link) mv "$addon" "$addon.saved"; ln -s "$addon.saved" "$addon";;
+    traversal) printf 'escape' > "$addon/..\\escape.vmesh_c";;
+    special) mkfifo "$addon/pipe";;
+esac
+printf '2 compiled, 0 failed\n' > "$log"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("missing-proton.mode"), "success").unwrap();
+    let mut host = Host::start(root);
+    let arguments = |name: &str| {
+        json!({
+            "sourceTree": root.join("source"), "sources": ["models/test.vmdl"], "name": name
+        })
+    };
+    let success = host.call("compile_assets", &arguments("success"));
+    assert_ne!(success["isError"], true, "{success}");
+    let result = &success["structuredContent"];
+    assert_eq!(result["compiled"], 2);
+    let vpk = result["vpk"].as_str().unwrap();
+    let original = fs::read(vpk).unwrap();
+    let mut entries = vpkmerge_core::inspect(vpk).unwrap().file_paths;
+    entries.sort();
+    assert_eq!(entries, ["models/generated.vmesh_c", "models/test.vmdl_c"]);
+    assert_eq!(result["entries"], json!(entries));
+    assert_eq!(
+        vpkmerge_core::read_vpk_entry(vpk, "models/test.vmdl_c").unwrap(),
+        b"models/generated.vmesh_c"
+    );
+    assert_eq!(
+        vpkmerge_core::read_vpk_entry(vpk, "models/generated.vmesh_c").unwrap(),
+        b"generated mesh"
+    );
+    for (mode, diagnostic) in [
+        ("fail", "compile failed"),
+        ("missing", "compile failed"),
+        ("file_link", "symlink"),
+        ("directory_link", "symlink"),
+        ("root_link", "symlink"),
+        ("traversal", "unsafe source filename"),
+        ("special", "regular file"),
+    ] {
+        fs::write(root.join("missing-proton.mode"), mode).unwrap();
+        let failed = host.call("compile_assets", &arguments(mode));
+        assert_eq!(failed["isError"], true, "{mode}: {failed}");
+        assert!(
+            failed["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(diagnostic),
+            "{mode}: {failed}"
+        );
+        assert!(!root.join(format!("staging/{mode}/assets_dir.vpk")).exists());
+        assert_eq!(fs::read(vpk).unwrap(), original);
+        assert_eq!(
+            fs::read(root.join("outside/sentinel")).unwrap(),
+            b"preserved"
+        );
+    }
 }

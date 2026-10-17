@@ -16,6 +16,8 @@ pub struct Config {
     pub staging: PathBuf,
     /// Extra markdown directories for the docs tools (`VPKMERGE_DOCS_DIRS`).
     pub docs_dirs: Vec<PathBuf>,
+    /// SDK paths are server configuration, never caller-selected write roots.
+    pub sdk: vpkmerge_core::sdk::SdkConfig,
 }
 
 impl Config {
@@ -23,6 +25,7 @@ impl Config {
     pub fn from_env() -> Self {
         Self {
             pak: discover_pak(),
+            sdk: vpkmerge_core::sdk::SdkConfig::default(),
             staging: env_path("VPKMERGE_STAGING_DIR").unwrap_or_else(default_staging),
             docs_dirs: std::env::var_os("VPKMERGE_DOCS_DIRS")
                 .map(|v| std::env::split_paths(&v).collect())
@@ -35,6 +38,7 @@ impl Config {
     pub fn new(pak: Option<PathBuf>, staging: PathBuf) -> Self {
         Self {
             pak: pak.ok_or_else(|| NOT_FOUND.to_owned()),
+            sdk: vpkmerge_core::sdk::SdkConfig::default(),
             staging,
             docs_dirs: Vec::new(),
         }

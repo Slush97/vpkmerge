@@ -32,6 +32,293 @@ const DEFAULT_LIMIT: usize = 30;
 const MAX_LIMIT: usize = 200;
 const THUMBNAIL_EDGE: u32 = 256;
 
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkStatus {
+    /// Resolved root, layout, profile, stamp, freshness, compiler and Proton readiness.
+    #[schemars(with = "serde_json::Value")]
+    pub sdk: vpkmerge_core::sdk::SdkStatus,
+    /// The next tool call or configuration correction.
+    pub next_call: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompileAssetsParams {
+    /// Absolute source-tree directory. All regular files are copied as dependencies; symlinks are rejected.
+    pub source_tree: String,
+    /// Selected relative source paths within sourceTree, such as panorama/layout/example.vxml.
+    pub sources: Vec<String>,
+    /// New staging directory name, containing only ASCII letters, digits, underscores or hyphens.
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledAssets {
+    /// New staged VPK to pass to inspect_mod.
+    pub vpk: String,
+    /// Compiled entries packed from this successful run only.
+    pub entries: Vec<String>,
+    /// This run's retained compiler log.
+    pub log_path: String,
+    /// Retained JSON compiler report, including summary counts and diagnostics.
+    pub report_path: String,
+    /// Number of resources compiled according to this run's summary.
+    pub compiled: u64,
+    /// Number of failures according to this run's summary (zero on success).
+    pub failed: u64,
+    /// Compiler summary, process status, diagnostics and fresh output paths.
+    #[schemars(with = "serde_json::Value")]
+    pub report: vpkmerge_core::sdk::CompileReport,
+    /// Suggested inspection call.
+    pub next_call: String,
+}
+
+impl Engine {
+    pub fn sdk_status(&self) -> Result<SdkStatus> {
+        let mut config = self.config.sdk.clone();
+        config.skip_stamp_check = Some(false);
+        let sdk = vpkmerge_core::sdk::status(&config)?;
+        let next_call = if sdk.ready {
+            "compile_assets({sourceTree: ABSOLUTE_DIRECTORY, sources: [RELATIVE_SOURCE], name: NEW_NAME})"
+        } else {
+            "Correct CSDK_ROOT, PROTON and RC_COMPAT_DATA_PATH in the server environment, restage stale native SDKs, then call sdk_status and compile_assets({sourceTree: ABSOLUTE_DIRECTORY, sources: [RELATIVE_SOURCE], name: NEW_NAME})"
+        }.to_owned();
+        Ok(SdkStatus { sdk, next_call })
+    }
+
+    pub fn compile_assets(&self, p: &CompileAssetsParams) -> Result<CompiledAssets> {
+        self.compile_assets_inner(p).with_context(|| format!(
+            "Call sdk_status, correct the reported configuration or inputs, then compile_assets({{sourceTree: {:?}, sources: {:?}, name: NEW_UNUSED_NAME}})",
+            p.source_tree, p.sources
+        ))
+    }
+
+    fn compile_assets_inner(&self, p: &CompileAssetsParams) -> Result<CompiledAssets> {
+        use vpkmerge_core::sdk;
+        ensure!(
+            !p.name.is_empty()
+                && p.name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            "invalid staging name"
+        );
+        ensure!(!p.sources.is_empty(), "sources must not be empty");
+        let source = PathBuf::from(&p.source_tree);
+        safe_directory_path(&source)?;
+        ensure!(
+            source.is_dir(),
+            "sourceTree is not a directory: {}",
+            source.display()
+        );
+        let files = source_files(&source)?;
+        for selected in &p.sources {
+            ensure!(
+                safe_relative_source(selected),
+                "unsafe relative source: {selected}"
+            );
+            ensure!(
+                files.contains(&PathBuf::from(selected)),
+                "source does not exist: {selected}"
+            );
+        }
+        let status = self.sdk_status()?.sdk;
+        ensure!(
+            status.ready,
+            "SDK is not ready: {}",
+            serde_json::to_string(&status.diagnostics)?
+        );
+        let mut config = status.config;
+        safe_directory_path(&config.root)?;
+        let retail = config
+            .retail_game_dir
+            .canonicalize()
+            .unwrap_or(config.retail_game_dir.clone());
+        ensure!(
+            !config.root.canonicalize()?.starts_with(&retail)
+                && config.root.join("game").canonicalize()? != retail,
+            "SDK root must be a dedicated stage, not the retail install"
+        );
+        let content_parent = config.root.join("content/citadel_addons");
+        let game_parent = config.root.join("game/citadel_addons");
+        for path in [&content_parent, &game_parent, &self.config.staging] {
+            safe_directory_path(path)?;
+            ensure!(
+                !path.starts_with(&retail),
+                "destination is inside retail: {}",
+                path.display()
+            );
+        }
+        let run = self.config.staging.join(&p.name);
+        ensure!(
+            !self.config.staging.starts_with(config.root.join("game"))
+                && !self
+                    .config
+                    .addons_dir()
+                    .is_some_and(|dir| self.config.staging.starts_with(dir)),
+            "staging must be outside game and installed addon directories"
+        );
+        ensure!(
+            !run.try_exists()? && std::fs::symlink_metadata(&run).is_err(),
+            "destination already exists: {}",
+            run.display()
+        );
+        let serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let addon = format!("mcp_{}_{serial}", std::process::id());
+        let content = content_parent.join(&addon);
+        let game = game_parent.join(&addon);
+        ensure!(
+            !content.exists() && !game.exists(),
+            "addon destination already exists"
+        );
+        for parent in [&content_parent, &game_parent, &self.config.staging] {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir(&run)?;
+        std::fs::create_dir(&content)?;
+        std::fs::create_dir(&game)?;
+        for relative in files {
+            let destination = content.join(&relative);
+            std::fs::create_dir_all(destination.parent().context("source parent missing")?)?;
+            std::fs::copy(source.join(relative), destination)?;
+        }
+        config.log_path = Some(run.join("compiler.log"));
+        let report = sdk::compile_resolved(
+            &config,
+            &sdk::CompileRequest {
+                addon,
+                sources: p.sources.iter().map(|path| content.join(path)).collect(),
+                ..sdk::CompileRequest::default()
+            },
+        )
+        .with_context(|| format!("compiler run retained at {}", run.display()))?;
+        pack_compiled_assets(report, &game, &run)
+    }
+}
+
+fn pack_compiled_assets(
+    report: vpkmerge_core::sdk::CompileReport,
+    game: &Path,
+    run: &Path,
+) -> Result<CompiledAssets> {
+    let report_path = run.join("report.json");
+    std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+    ensure!(
+        report.success(),
+        "compile failed; log: {}; report: {}; diagnostics: {}",
+        report.log_path.display(),
+        report_path.display(),
+        serde_json::to_string(&report)?
+    );
+    safe_directory_path(game)?;
+    let root = game.canonicalize()?;
+    let mut files = source_files(game)?;
+    files.sort();
+    let mut packed = Vec::new();
+    for relative in files {
+        let path = game.join(&relative);
+        safe_directory_path(&path)?;
+        ensure!(
+            path.canonicalize()?.starts_with(&root),
+            "output escapes addon"
+        );
+        packed.push((
+            relative.to_string_lossy().replace('\\', "/"),
+            std::fs::read(path)?,
+        ));
+    }
+    let vpk = run.join("assets_dir.vpk");
+    vpkmerge_core::pack(
+        &packed
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .collect::<Vec<_>>(),
+        &vpk,
+    )?;
+    Ok(CompiledAssets {
+        compiled: report
+            .summary
+            .context("successful compile has no summary")?
+            .compiled,
+        failed: report
+            .summary
+            .context("successful compile has no summary")?
+            .failed,
+        next_call: format!("inspect_mod({{vpk: {:?}}})", vpk.display().to_string()),
+        vpk: vpk.display().to_string(),
+        entries: packed.into_iter().map(|(path, _)| path).collect(),
+        log_path: report.log_path.display().to_string(),
+        report_path: report_path.display().to_string(),
+        report,
+    })
+}
+
+fn safe_relative_source(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\\', ':', '\n', '\r'])
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn safe_directory_path(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute(),
+        "path must be absolute: {}",
+        path.display()
+    );
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        ensure!(
+            !matches!(component, std::path::Component::ParentDir),
+            "path traversal: {}",
+            path.display()
+        );
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => ensure!(
+                !meta.file_type().is_symlink(),
+                "symlink destination or source: {}",
+                current.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn source_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut directories = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            ensure!(
+                !kind.is_symlink(),
+                "file tree contains a symlink: {}",
+                entry.path().display()
+            );
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else {
+                ensure!(kind.is_file(), "tree entry must be a regular file");
+                let relative = entry.path().strip_prefix(root)?.to_path_buf();
+                ensure!(
+                    safe_relative_source(&relative.to_string_lossy()),
+                    "unsafe source filename"
+                );
+                files.push(relative);
+            }
+        }
+    }
+    Ok(files)
+}
+
 pub struct Engine {
     config: Config,
     loaded: Mutex<Loaded>,
@@ -2313,5 +2600,204 @@ mod tests {
         assert!(edit(Some(100), None).apply(b"not audio").is_err());
         assert!(edit(None, Some(100)).apply(b"not audio").is_err());
         assert_eq!(edit(None, None).apply(b"not audio").unwrap(), b"not audio");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod sdk_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn put(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn fixture(root: &Path) -> (Engine, CompileAssetsParams) {
+        let stage = root.join("sdk");
+        put(
+            &stage.join("game/bin_tools/win64/resourcecompiler.exe"),
+            "fake",
+        );
+        put(&stage.join("game/citadel/gameinfo.gi"), "fake");
+        let proton = root.join("launcher");
+        put(
+            &proton,
+            r#"#!/bin/bash
+set -eu
+printf '%s\n' "$@" > "$0.args"
+shift 2
+while (($#)); do
+    case "$1" in
+        -con_logfile) log=${2#Z:}; log=${log//\\//}; shift 2;;
+        -filelist) list=${2#Z:}; list=${list//\\//}; shift 2;;
+        *) shift;;
+    esac
+done
+while IFS= read -r source; do
+    source=${source%$'\r'}; source=${source#Z:}; source=${source//\\//}
+    out=${source/\/content\//\/game\/}_c
+    mkdir -p "${out%/*}"
+    printf 'compiled' > "$out"
+done < "$list"
+if [[ -f "$0.fail" ]]; then
+    printf 'RESOURCE COMPILE ERROR: current failure\n0 compiled, 1 failed\n' > "$log"
+    exit 1
+fi
+printf '1 compiled, 0 failed\n' > "$log"
+"#,
+        );
+        fs::set_permissions(&proton, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = Config::new(None, root.join("staging"));
+        config.sdk = vpkmerge_core::sdk::SdkConfig {
+            root: Some(stage),
+            proton: Some(proton),
+            steam_root: Some(root.join("steam")),
+            compat_data_path: Some(root.join("prefix")),
+            retail_game_dir: Some(root.join("retail/game")),
+            log_path: Some(root.join("must-not-write.log")),
+            skip_stamp_check: Some(false),
+        };
+        put(&root.join("source/panorama/test.vxml"), "source");
+        put(&root.join("source/dependency.txt"), "dependency");
+        (
+            Engine::new(config),
+            CompileAssetsParams {
+                source_tree: root.join("source").display().to_string(),
+                sources: vec!["panorama/test.vxml".into()],
+                name: "first".into(),
+            },
+        )
+    }
+
+    fn failure(engine: &Engine, params: &CompileAssetsParams, expected: &str) {
+        let error = format!("{:#}", engine.compile_assets(params).unwrap_err());
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("sdk_status") && error.contains("compile_assets"));
+    }
+
+    #[test]
+    fn sdk_compile_preserves_outputs_and_packs_only_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (engine, mut params) = fixture(root);
+        assert!(engine.sdk_status().unwrap().sdk.ready);
+        assert!(!root.join("staging").exists());
+        assert!(!root.join("prefix").exists());
+        let first = engine.compile_assets(&params).unwrap();
+        assert_eq!(first.entries, ["panorama/test.vxml_c"]);
+        assert_eq!(
+            vpkmerge_core::inspect(&first.vpk).unwrap().file_paths,
+            first.entries
+        );
+        assert!(first.next_call.contains("inspect_mod"));
+        assert!(Path::new(&first.log_path).is_file());
+        assert!(Path::new(&first.report_path).is_file());
+        assert!(first
+            .report
+            .filelist_path
+            .starts_with(root.join("staging/first")));
+        assert!(!root.join("must-not-write.log").exists());
+        let original = fs::read(&first.vpk).unwrap();
+        failure(&engine, &params, "already exists");
+        params.name = "second".into();
+        let second = engine.compile_assets(&params).unwrap();
+        assert_ne!(first.report.compiled_paths, second.report.compiled_paths);
+        let addons = fs::read_dir(root.join("sdk/content/citadel_addons")).unwrap();
+        for addon in addons {
+            assert_eq!(
+                fs::read(addon.unwrap().path().join("dependency.txt")).unwrap(),
+                b"dependency"
+            );
+        }
+        put(&root.join("launcher.fail"), "fail");
+        params.name = "failure".into();
+        failure(&engine, &params, "current failure");
+        assert!(!root.join("staging/failure/assets_dir.vpk").exists());
+        assert!(root.join("staging/failure/report.json").is_file());
+        assert_eq!(fs::read(&first.vpk).unwrap(), original);
+        let argv = fs::read_to_string(root.join("launcher.args")).unwrap();
+        assert!(!argv.contains("-outroot") && !argv.contains("-consolelog"));
+    }
+
+    #[test]
+    fn sdk_compile_rejects_unsafe_sources_and_destinations_before_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (engine, mut params) = fixture(root);
+        for path in [
+            "../escape.vxml",
+            "/absolute.vxml",
+            "C:\\escape.vxml",
+            "x\n-filelist",
+            "missing.vxml",
+        ] {
+            params.sources = vec![path.into()];
+            failure(&engine, &params, "source");
+            assert!(!root.join("staging").exists());
+        }
+        params.sources = vec!["panorama/test.vxml".into()];
+        params.name = "../escape".into();
+        failure(&engine, &params, "name");
+        params.name = "first".into();
+        symlink(root.join("launcher"), root.join("source/link")).unwrap();
+        failure(&engine, &params, "symlink");
+        fs::remove_file(root.join("source/link")).unwrap();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        symlink(root.join("outside"), root.join("staging")).unwrap();
+        failure(&engine, &params, "symlink");
+        fs::remove_file(root.join("staging")).unwrap();
+        fs::create_dir_all(root.join("sdk/content")).unwrap();
+        symlink(
+            root.join("outside"),
+            root.join("sdk/content/citadel_addons"),
+        )
+        .unwrap();
+        failure(&engine, &params, "symlink");
+        assert!(!root.join("staging").exists());
+        assert!(!root.join("prefix").exists());
+        assert!(fs::read_dir(root.join("outside")).unwrap().next().is_none());
+        for field in ["outRoot", "extraArgs", "clean", "csdkRoot"] {
+            let mut value =
+                serde_json::json!({"sourceTree": "/tmp", "sources": ["x"], "name": "x"});
+            value[field] = serde_json::json!("redirect");
+            assert!(serde_json::from_value::<CompileAssetsParams>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn sdk_missing_and_stale_configuration_never_creates_outputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut engine, params) = fixture(root);
+        engine.config.sdk.root = Some(root.join("missing"));
+        assert!(!engine.sdk_status().unwrap().sdk.ready);
+        failure(&engine, &params, "SDK is not ready");
+        engine.config.sdk.root = Some(root.join("sdk"));
+        engine.config.sdk.proton = Some(root.join("missing-proton"));
+        failure(&engine, &params, "SDK is not ready");
+        engine.config.sdk.proton = Some(root.join("launcher"));
+        put(
+            &root.join("sdk/game/bin/win64/resourcecompiler.exe"),
+            "fake",
+        );
+        put(
+            &root.join("sdk/game/citadel/steam.inf"),
+            "ClientVersion=1\nSourceRevision=1\n",
+        );
+        put(
+            &root.join("retail/game/citadel/steam.inf"),
+            "ClientVersion=2\nSourceRevision=2\n",
+        );
+        engine.config.sdk.skip_stamp_check = Some(true);
+        assert_eq!(
+            engine.sdk_status().unwrap().sdk.freshness,
+            vpkmerge_core::sdk::Freshness::Stale
+        );
+        failure(&engine, &params, "SDK is not ready");
+        assert!(!root.join("staging").exists());
+        assert!(!root.join("prefix").exists());
+        assert!(!root.join("launcher.args").exists());
     }
 }

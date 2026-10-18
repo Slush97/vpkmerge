@@ -27,7 +27,7 @@ pub use patch::{
 };
 pub use rewrap::rewrap_uncompressed;
 pub use types::Value;
-pub use wire::{encode_v5, encode_v5_like, Document, Node, Val};
+pub use wire::{encode_v5, encode_v5_like, node_like, Document, Node, Val};
 
 use crate::error::DecodeError;
 

@@ -66,6 +66,10 @@ enum Command {
     /// Check compiled KV3 resources against the game schema, or describe a
     /// schema class for editors.
     Schema(SchemaCmd),
+    /// Keep a mod as replayable edits (JSON Lines): decompile game sources into
+    /// a content tree, change schema-checked values, and replay recipes onto a
+    /// new game build, reporting values the game changed since.
+    Recipe(RecipeCmd),
     /// Route entries from one VPK into N output VPKs by path predicate.
     Split(SplitCmd),
 
@@ -2067,6 +2071,92 @@ struct SchemaDescribeArgs {
 }
 
 #[derive(Args)]
+struct RecipeCmd {
+    /// Parsed schema directory. Defaults to `VPKMERGE_SCHEMA_DIR`.
+    #[arg(long, value_name = "DIR", global = true)]
+    schema: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: RecipeCommand,
+}
+
+#[derive(Subcommand)]
+enum RecipeCommand {
+    /// Decompile a game entry into the content tree and record it.
+    Source(RecipeSourceArgs),
+    /// Change one schema-checked value in a source file, in place, and record
+    /// it. Prints the change as one JSON line.
+    Set(RecipeSetArgs),
+    /// Replay recipes in order into a content tree, decompiling sources from
+    /// `--vpk`. Later recipes win where two set the same value.
+    Replay(RecipeReplayArgs),
+}
+
+#[derive(Args)]
+struct RecipeSourceArgs {
+    /// Recipe to append to.
+    #[arg(long, value_name = "FILE")]
+    recipe: PathBuf,
+
+    /// Content root the source paths are relative to (an addon's content dir).
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+
+    /// Game pak to read `--entry` from.
+    #[arg(long, value_name = "VPK")]
+    vpk: PathBuf,
+
+    /// Compiled entry, e.g. `particles/generic/foo.vpcf_c`.
+    #[arg(long, value_name = "PATH")]
+    entry: String,
+
+    /// Source path under `--root`. Defaults to the entry without `_c`.
+    #[arg(long = "as", value_name = "PATH")]
+    file: Option<String>,
+}
+
+#[derive(Args)]
+struct RecipeSetArgs {
+    /// Recipe to append to. Without it the file is edited and nothing recorded.
+    #[arg(long, value_name = "FILE")]
+    recipe: Option<PathBuf>,
+
+    /// Content root `FILE` is relative to.
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+
+    /// Source file under `--root`, e.g. `particles/livetest/test_fx.vpcf`.
+    file: String,
+
+    /// Value path: fields joined by `.`, list items as `[N]`, `[Class]` or
+    /// `[Class#N]`, e.g. `m_Renderers[C_OP_RenderModels].m_nColorBlendType`.
+    path: String,
+
+    /// New value as JSON (`0.5`, `[255, 40, 200]`, `"PARTICLE_COLOR_BLEND_ADD"`).
+    /// Text that is not JSON is taken as a string.
+    value: String,
+}
+
+#[derive(Args)]
+struct RecipeReplayArgs {
+    /// Content root to replay into.
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+
+    /// Game pak that `source` steps decompile from.
+    #[arg(long, value_name = "VPK")]
+    vpk: PathBuf,
+
+    /// Recipes, applied in order.
+    #[arg(required = true)]
+    recipes: Vec<PathBuf>,
+
+    /// Emit the replay report as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct SdkCmd {
     #[command(subcommand)]
     command: SdkCommand,
@@ -2219,6 +2309,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Some(Command::Sdk(args)) => run_sdk(&args),
         Some(Command::Schema(args)) => run_schema(&args),
+        Some(Command::Recipe(args)) => run_recipe(&args),
         Some(Command::Split(args)) => run_split(args),
         Some(Command::Portrait(args)) => run_portrait(args),
         Some(Command::Model(args)) => run_model(args),
@@ -5651,6 +5742,77 @@ fn run_schema(args: &SchemaCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn run_recipe(args: &RecipeCmd) -> Result<()> {
+    use vpkmerge_core::recipe;
+    use vpkmerge_core::schema::Schema;
+
+    let schema = || match &args.schema {
+        Some(dir) => Schema::load(dir),
+        None => Schema::load_default(),
+    };
+    match &args.command {
+        RecipeCommand::Source(a) => {
+            let file = a
+                .file
+                .as_deref()
+                .unwrap_or_else(|| recipe::source_path(&a.entry));
+            let step = recipe::source(&a.vpk, &a.entry, &a.root, file)?;
+            recipe::append(&a.recipe, &step)?;
+            println!("{}", a.root.join(file).display());
+        }
+        RecipeCommand::Set(a) => {
+            let value = serde_json::from_str(&a.value)
+                .unwrap_or_else(|_| serde_json::Value::String(a.value.clone()));
+            let (step, change) = recipe::set(&schema()?, &a.root, &a.file, &a.path, &value)?;
+            if let Some(r) = &a.recipe {
+                recipe::append(r, &step)?;
+            }
+            println!("{}", serde_json::to_string(&change)?);
+        }
+        RecipeCommand::Replay(a) => {
+            let recipes = a
+                .recipes
+                .iter()
+                .map(|p| recipe::read(p))
+                .collect::<Result<Vec<_>>>()?;
+            let out = recipe::replay(&schema()?, &recipes, &a.vpk, &a.root)?;
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            println!(
+                "{} sources, {} sets into {}",
+                out.sources,
+                out.sets,
+                a.root.display()
+            );
+            for d in &out.drift {
+                println!(
+                    "drift     {}  {}  recorded {}, game now {}",
+                    d.file,
+                    d.path,
+                    json_or_absent(d.recorded.as_ref()),
+                    json_or_absent(d.found.as_ref())
+                );
+            }
+            for o in &out.overrides {
+                println!(
+                    "override  {}  {}  {} replaced by {}",
+                    o.file,
+                    o.path,
+                    a.recipes[o.recipe].display(),
+                    a.recipes[o.by].display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_or_absent(v: Option<&serde_json::Value>) -> String {
+    v.map_or_else(|| "absent".to_owned(), ToString::to_string)
 }
 
 fn run_vdata_check(args: &VdataCheckCmd) -> Result<()> {

@@ -223,6 +223,30 @@ tool descriptions. Types the dumps reference but never define (`CPiecewiseCurve`
 of real findings (stale fields the current classes dropped, two empty-string float
 inputs).
 
+## KV3 text, decompile and recipes (`decompile`, `recipe`)
+
+`morphic::kv3::text` writes a lossless `Node` as KV3 text and parses it back,
+value flags included (`resource:"..."` is what puts a reference in RERL).
+`vpkmerge decompile (--vpk P --entry E | --file F)` prints any KV3 `DATA` resource
+as resourcecompiler input. All 17,670 pak01 particles round-trip; current-format
+ones recompile through retail RC to byte-identical DATA and RERL, older ones come
+back upgraded to the current GUID. RC keys on the header's format GUID, not its
+name.
+
+`vpkmerge_core::recipe` keeps a mod as JSON Lines of steps: `source` decompiles a
+game entry into a content tree, `set` makes one schema-checked edit
+(`Schema::set` on the `Value` view, written back through `morphic::kv3::node_like`
+so untouched nodes keep their flags and widths) and records the value it
+replaced. `replay` rebuilds the tree from a pak: a file is decompiled once, later
+recipes edit on top of earlier ones, a value two recipes set goes to the later one
+(`overrides`), and a recorded old value the game no longer has is reported as
+`drift`, the signal that Valve changed it since. CLI: `vpkmerge recipe source
+--recipe R --root DIR --vpk P --entry E [--as PATH]`, `vpkmerge recipe set
+[--recipe R] --root DIR FILE PATH VALUE`, `vpkmerge recipe replay --root DIR --vpk
+P RECIPE...`. Pointed at an addon's content dir while the tools engine runs, every
+`set` recompiles live (`tools/csdk-native`). A `set` that adds a resource-typed
+field the file lacks writes a plain string, not `resource:`.
+
 ## Outdated vdata check (`vdata-check`)
 
 A mod that ships a game `.vdata_c` (`scripts/heroes.vdata_c`, `scripts/abilities.vdata_c`)

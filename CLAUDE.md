@@ -243,7 +243,8 @@ recipes edit on top of earlier ones, a value two recipes set goes to the later o
 `drift`, the signal that Valve changed it since. CLI: `vpkmerge recipe source
 --recipe R --root DIR --vpk P --entry E [--as PATH]`, `vpkmerge recipe set
 [--recipe R] --root DIR FILE PATH VALUE`, `vpkmerge recipe replay --root DIR --vpk
-P RECIPE...`. Pointed at an addon's content dir while the tools engine runs, every
+P RECIPE...`, and `vpkmerge recipe show --root DIR FILE` (the source as JSON, for
+editors; `schema describe --json` gives the fields). Pointed at an addon's content dir while the tools engine runs, every
 `set` recompiles live (`tools/csdk-native`). A `set` that adds a resource-typed
 field the file lacks writes a plain string, not `resource:`.
 

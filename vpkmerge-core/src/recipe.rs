@@ -80,6 +80,15 @@ pub fn set_in_text(
     Ok((out, change))
 }
 
+/// The source file `root/file` as JSON (classes, fields and values), for
+/// editors that render it.
+pub fn show(root: &Path, file: &str) -> Result<Json> {
+    let full = root.join(file);
+    let text = fs::read_to_string(&full).with_context(|| format!("reading {}", full.display()))?;
+    let parsed = morphic::kv3::text::parse(&text)?;
+    Ok(crate::soundevents::value_to_json(&parsed.root.to_value()))
+}
+
 /// The source path a compiled entry decompiles to: the entry without `_c`.
 #[must_use]
 pub fn source_path(entry: &str) -> &str {

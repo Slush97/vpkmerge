@@ -2090,6 +2090,18 @@ enum RecipeCommand {
     /// Replay recipes in order into a content tree, decompiling sources from
     /// `--vpk`. Later recipes win where two set the same value.
     Replay(RecipeReplayArgs),
+    /// Print a source file as JSON (classes, fields, values) for editors.
+    Show(RecipeShowArgs),
+}
+
+#[derive(Args)]
+struct RecipeShowArgs {
+    /// Content root `FILE` is relative to.
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+
+    /// Source file under `--root`.
+    file: String,
 }
 
 #[derive(Args)]
@@ -5770,6 +5782,12 @@ fn run_recipe(args: &RecipeCmd) -> Result<()> {
                 recipe::append(r, &step)?;
             }
             println!("{}", serde_json::to_string(&change)?);
+        }
+        RecipeCommand::Show(a) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&recipe::show(&a.root, &a.file)?)?
+            );
         }
         RecipeCommand::Replay(a) => {
             let recipes = a

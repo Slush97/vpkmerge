@@ -200,6 +200,29 @@ the rest after the user confirms.
   breaks that script. `workbench/src-tauri` won't compile until the binary exists, so
   run `pnpm sidecar` in `workbench/` first (CI touches an empty placeholder instead).
 
+## Game schema (`schema`)
+
+`vpkmerge_core::schema::Schema` loads the per-build schema JSON that
+`tools/csdk-native/schema/parse_schemas.py` writes from GameTracking's DumpSource2
+headers (a directory, or `VPKMERGE_SCHEMA_DIR`). `validate` checks a decoded KV3
+tree: `_class` names a known class of the declared type, every key is a field of
+the class or an ancestor, values fit the field type (enums by name, value or
+numeric string; particle inputs also as their bare literal: number, vector,
+control point). `set(root, path, json)` edits one value under the same checks and
+returns a `Change {path, old, new}` (one JSON line, a recipe step); paths select
+list items by `[N]`, `[Class]` or `[Class#N]` and are reported in class form.
+`describe(class)` merges inherited fields with kind, default, friendly name,
+group, hide condition and enum members: the input for generated panels and MCP
+tool descriptions. Types the dumps reference but never define (`CPiecewiseCurve`,
+`CColorGradient`, `CParticleNamedValueRef`, `ParticleParamID_t`,
+`CPulseValueFullType`) are filled in from the shipped files' KV3 layout
+(`SUPPLEMENT`). CLI: `vpkmerge schema [--schema DIR] check (--vpk V --entry E |
+--file F) [--json]` (exit 1 on findings) and `vpkmerge schema describe CLASS
+[--json]`. Live test `tests/schema_live.rs` (gated on `DEADLOCK_PAK` and
+`VPKMERGE_SCHEMA_DIR`): all 17,670 pak01 particles validate except a pinned list
+of real findings (stale fields the current classes dropped, two empty-string float
+inputs).
+
 ## Outdated vdata check (`vdata-check`)
 
 A mod that ships a game `.vdata_c` (`scripts/heroes.vdata_c`, `scripts/abilities.vdata_c`)

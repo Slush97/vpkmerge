@@ -63,6 +63,9 @@ struct Cli {
 enum Command {
     /// Inspect an SDK or compile staged addon sources through Proton.
     Sdk(SdkCmd),
+    /// Check compiled KV3 resources against the game schema, or describe a
+    /// schema class for editors.
+    Schema(SchemaCmd),
     /// Route entries from one VPK into N output VPKs by path predicate.
     Split(SplitCmd),
 
@@ -1989,6 +1992,57 @@ impl From<PortraitInfo> for ManifestEntry {
 }
 
 #[derive(Args)]
+struct SchemaCmd {
+    /// Parsed schema directory (`tools/csdk-native/schema/parse_schemas.py`
+    /// output). Defaults to `VPKMERGE_SCHEMA_DIR`.
+    #[arg(long, value_name = "DIR", global = true)]
+    schema: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: SchemaCommand,
+}
+
+#[derive(Subcommand)]
+enum SchemaCommand {
+    /// Validate a compiled KV3 resource (a `.vpcf_c`, ...) against the schema:
+    /// unknown classes and fields, wrong value types, unknown enum values.
+    /// Exits 1 when there are findings.
+    Check(SchemaCheckArgs),
+    /// Print a class's fields, inherited ones first, with type, default and the
+    /// editor metadata (friendly name, group, hide condition).
+    Describe(SchemaDescribeArgs),
+}
+
+#[derive(Args)]
+struct SchemaCheckArgs {
+    /// VPK to read `--entry` from.
+    #[arg(long, value_name = "VPK", requires = "entry", conflicts_with = "file")]
+    vpk: Option<PathBuf>,
+
+    /// Entry inside `--vpk` (e.g. `particles/generic/foo.vpcf_c`).
+    #[arg(long, value_name = "PATH", requires = "vpk")]
+    entry: Option<String>,
+
+    /// A compiled resource on disk.
+    #[arg(long, value_name = "FILE", required_unless_present = "vpk")]
+    file: Option<PathBuf>,
+
+    /// Emit `{resource, build, findings}` as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct SchemaDescribeArgs {
+    /// Class name, e.g. `C_OP_FadeAndKill`.
+    class: String,
+
+    /// Emit the full description as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct SdkCmd {
     #[command(subcommand)]
     command: SdkCommand,
@@ -2140,6 +2194,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Some(Command::Sdk(args)) => run_sdk(&args),
+        Some(Command::Schema(args)) => run_schema(&args),
         Some(Command::Split(args)) => run_split(args),
         Some(Command::Portrait(args)) => run_portrait(args),
         Some(Command::Model(args)) => run_model(args),
@@ -5454,6 +5509,101 @@ fn run_vmat(args: &VmatCmd) -> Result<()> {
         out.display(),
         report.materials_patched
     );
+    Ok(())
+}
+
+fn run_schema(args: &SchemaCmd) -> Result<()> {
+    use std::fmt::Write as _;
+
+    use vpkmerge_core::schema::{count_by_kind, Schema};
+
+    let schema = match &args.schema {
+        Some(dir) => Schema::load(dir)?,
+        None => Schema::load_default()?,
+    };
+    let build = schema.build().unwrap_or("unknown");
+    match &args.command {
+        SchemaCommand::Check(a) => {
+            let (name, bytes) = match (&a.vpk, &a.entry, &a.file) {
+                (Some(vpk), Some(entry), _) => {
+                    (entry.clone(), vpkmerge_core::read_vpk_entry(vpk, entry)?)
+                }
+                (_, _, Some(file)) => (
+                    file.display().to_string(),
+                    std::fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+                ),
+                _ => unreachable!("clap requires --vpk with --entry, or --file"),
+            };
+            let findings = schema
+                .validate_resource(&bytes)
+                .with_context(|| format!("checking {name}"))?;
+            if a.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "resource": name,
+                        "build": schema.build(),
+                        "findings": findings,
+                    }))
+                    .context("serializing JSON")?
+                );
+            } else if findings.is_empty() {
+                println!("{name}: no findings (schema build {build})");
+            } else {
+                for f in &findings {
+                    println!("{:<18}  {}  {}", f.kind.as_str(), f.path, f.detail);
+                }
+                let counts: Vec<String> = count_by_kind(&findings)
+                    .into_iter()
+                    .map(|(kind, n)| format!("{n} {}", kind.as_str()))
+                    .collect();
+                println!("{name}: {} (schema build {build})", counts.join(", "));
+            }
+            if !findings.is_empty() {
+                std::process::exit(1);
+            }
+        }
+        SchemaCommand::Describe(a) => {
+            let info = schema
+                .describe(&a.class)
+                .with_context(|| format!("no class {} in schema build {build}", a.class))?;
+            if a.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&info).context("serializing JSON")?
+                );
+                return Ok(());
+            }
+            println!("{}", info.name);
+            if !info.ancestors.is_empty() {
+                println!("  derives from {}", info.ancestors.join(" > "));
+            }
+            if !info.subclasses.is_empty() {
+                println!("  {} subclasses", info.subclasses.len());
+            }
+            let mut group = None;
+            for f in &info.fields {
+                if f.group != group {
+                    group.clone_from(&f.group);
+                    println!("  [{}]", group.as_deref().unwrap_or("-"));
+                }
+                let mut line = format!("    {:<40} {:<11}", f.name, f.kind);
+                if let Some(label) = &f.friendly_name {
+                    let _ = write!(line, " {label:?}");
+                }
+                if let Some(default) = &f.default {
+                    let default = default.to_string();
+                    if default.len() <= 40 {
+                        let _ = write!(line, " = {default}");
+                    }
+                }
+                if let Some(cond) = &f.hide_if {
+                    let _ = write!(line, "  (hidden if {cond})");
+                }
+                println!("{line}");
+            }
+        }
+    }
     Ok(())
 }
 

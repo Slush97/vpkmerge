@@ -94,6 +94,11 @@ enum Command {
     /// pak01_dir.vpk --out-dir dusk-ibl`.
     Cubemap(CubemapCmd),
 
+    /// Print a compiled KV3 resource (`.vpcf_c`, `.vsndevts_c`, ...) as the KV3
+    /// text resourcecompiler takes as input, value flags and format GUID kept.
+    /// For particles and soundevents that text is the editable source.
+    Decompile(DecompileCmd),
+
     /// Recolor a hero's full ability VFX (particles + color textures + baked
     /// vertex colors) to one hue and pack it into a single addon VPK. The
     /// one-call bridge for a mod manager: composes all three recolor mechanisms
@@ -938,6 +943,25 @@ struct CubemapCmd {
     /// Directory to write the six face files into (created if missing).
     #[arg(long = "out-dir", value_name = "DIR")]
     out_dir: PathBuf,
+}
+
+#[derive(Args)]
+struct DecompileCmd {
+    /// VPK to read `--entry` from (e.g. `pak01_dir.vpk`).
+    #[arg(long, value_name = "VPK", requires = "entry", conflicts_with = "file")]
+    vpk: Option<PathBuf>,
+
+    /// Entry path inside `--vpk` (e.g. `particles/abilities/bookworm/bookworm_ultimate_model.vpcf_c`).
+    #[arg(long, value_name = "PATH", requires = "vpk")]
+    entry: Option<String>,
+
+    /// A compiled resource file on disk.
+    #[arg(long, value_name = "FILE", required_unless_present = "vpk")]
+    file: Option<PathBuf>,
+
+    /// Write the text here instead of stdout.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -2201,6 +2225,7 @@ fn main() -> Result<()> {
         Some(Command::Soundevents(args)) => run_soundevents(args),
         Some(Command::Texture(args)) => run_texture(args),
         Some(Command::Cubemap(args)) => run_cubemap(&args),
+        Some(Command::Decompile(args)) => run_decompile(&args),
         Some(Command::RecolorHero(args)) => run_recolor_hero(&args),
         Some(Command::Prism(args)) => run_prism(&args),
         Some(Command::TrippySkin(args)) => run_trippy_skin(&args),
@@ -3792,6 +3817,27 @@ fn run_cubemap(args: &CubemapCmd) -> Result<()> {
         reports.len(),
         args.out_dir.display()
     );
+    Ok(())
+}
+
+fn run_decompile(args: &DecompileCmd) -> Result<()> {
+    let (bytes, name) = match (&args.vpk, &args.entry, &args.file) {
+        (Some(vpk), Some(entry), _) => (vpkmerge_core::read_vpk_entry(vpk, entry)?, entry.clone()),
+        (_, _, Some(file)) => (
+            std::fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+            file.to_string_lossy().into_owned(),
+        ),
+        _ => unreachable!("clap requires --vpk with --entry, or --file"),
+    };
+    let text = vpkmerge_core::decompile(&bytes, vpkmerge_core::format_name_for(&name))
+        .with_context(|| format!("decompiling {name}"))?;
+    match &args.out {
+        Some(out) => {
+            std::fs::write(out, &text).with_context(|| format!("writing {}", out.display()))?;
+            eprintln!("{name}: wrote {} ({} bytes)", out.display(), text.len());
+        }
+        None => print!("{text}"),
+    }
     Ok(())
 }
 

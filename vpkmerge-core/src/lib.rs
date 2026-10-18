@@ -73,6 +73,9 @@ pub use vdata_check::{check_vdata, VdataChecker, VdataReport, VdataStatus};
 pub mod cubemap;
 pub use cubemap::{export_cubemap_hdr, CubemapFaceReport, CUBEMAP_FACE_NAMES};
 
+pub mod decompile;
+pub use decompile::{decompile, format_name_for};
+
 pub mod recolor;
 pub use recolor::{
     inspect_texture, recolor_model_vertex_colors, recolor_texture_hue, recolor_texture_image,

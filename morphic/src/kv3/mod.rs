@@ -15,6 +15,7 @@
 mod patch;
 mod reader;
 mod rewrap;
+pub mod text;
 mod types;
 mod wire;
 mod writer;
@@ -79,6 +80,39 @@ impl Format {
         let mut guid = [0u8; 16];
         guid.copy_from_slice(&data[4..20]);
         Ok(Self(guid))
+    }
+
+    /// The GUID in its text form (`dd571be4-586e-4f41-8b2d-5bbc969e1c53`): the
+    /// first three groups are stored little-endian.
+    #[must_use]
+    pub fn guid(&self) -> String {
+        let b = &self.0;
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:012x}",
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u16::from_le_bytes([b[4], b[5]]),
+            u16::from_le_bytes([b[6], b[7]]),
+            b[8],
+            b[9],
+            u64::from_be_bytes([0, 0, b[10], b[11], b[12], b[13], b[14], b[15]])
+        )
+    }
+
+    /// Inverse of [`guid`](Self::guid).
+    #[must_use]
+    pub fn from_guid(text: &str) -> Option<Self> {
+        let hex: String = text.chars().filter(|c| *c != '-').collect();
+        if hex.len() != 32 || text.len() != 36 {
+            return None;
+        }
+        let mut raw = [0u8; 16];
+        for (i, byte) in raw.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+        }
+        raw[..4].reverse();
+        raw[4..6].reverse();
+        raw[6..8].reverse();
+        Some(Self(raw))
     }
 }
 

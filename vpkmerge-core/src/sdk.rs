@@ -947,11 +947,77 @@ fn prepare_compile(
             output.display()
         );
     }
+    if status.layout == SdkLayout::Csdk13 {
+        for source in &sources {
+            check_csdk13_cloth_proxy_names(source)?;
+        }
+    }
     Ok(PreparedCompile {
         status,
         sources,
         outputs,
     })
+}
+
+fn check_csdk13_cloth_proxy_names(source: &Path) -> Result<()> {
+    if !source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vmdl"))
+    {
+        return Ok(());
+    }
+    let Ok(text) = fs::read_to_string(source) else {
+        return Ok(());
+    };
+    let needle = "\"ClothProxyMeshFile\"";
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(needle) {
+        let abs = offset + pos;
+        let open = text[..abs].rfind('{');
+        let close = text[abs..].find('}').map(|rel| abs + rel);
+        if let (Some(open), Some(close)) = (open, close) {
+            let block = &text[open..=close];
+            let has_class = block
+                .split("_class")
+                .nth(1)
+                .is_some_and(|rest| rest.trim_start().starts_with('='));
+            if has_class && !block_has_non_empty_name(block) {
+                bail!(
+                    "CSDK13 resourcecompiler.dll crashes on ClothProxyMeshFile without a non-empty 'name' field in {}; add name = \"...\" to ClothProxyMeshFile",
+                    source.display()
+                );
+            }
+        }
+        offset = abs + needle.len();
+    }
+    Ok(())
+}
+
+fn block_has_non_empty_name(block: &str) -> bool {
+    let mut rest = block;
+    while let Some(pos) = rest.find("name") {
+        let before_ok = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after = &rest[pos + 4..];
+        if before_ok {
+            let trimmed = after.trim_start();
+            if let Some(val) = trimmed.strip_prefix('=') {
+                let val = val.trim_start();
+                if let Some(inner) = val.strip_prefix('"') {
+                    if let Some(end) = inner.find('"') {
+                        if !inner[..end].is_empty() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        rest = after;
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

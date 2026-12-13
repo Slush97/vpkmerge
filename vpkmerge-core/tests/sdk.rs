@@ -792,3 +792,61 @@ fn compile_waits_for_exclusive_compat_prefix_lock() {
     assert!(report.success());
     assert!(done.load(Ordering::SeqCst));
 }
+
+#[test]
+fn csdk13_rejects_unnamed_cloth_proxy_mesh_file_before_launch() {
+    let fixture = Fixture::new(true);
+    put(&fixture.config.root.join("csdkcfg.exe"), "launcher");
+    put(
+        &fixture
+            .config
+            .root
+            .join("game/citadel/readonly_tools_asset_info.binOFF"),
+        "asset-info",
+    );
+    put(
+        &fixture
+            .config
+            .root
+            .join("game/citadel/readonly_tools_asset_info.bin"),
+        "asset-info",
+    );
+    let unnamed = fixture
+        .config
+        .root
+        .join("content/citadel_addons/demo/models/unnamed_cloth.vmdl");
+    put(
+        &unnamed,
+        r#"{ _class = "ClothProxyMeshFile" filename = "models/proxy.dmx" }"#,
+    );
+    let err = sdk::compile_resolved(
+        &fixture.config,
+        &CompileRequest {
+            addon: "demo".into(),
+            sources: vec![unnamed],
+            ..CompileRequest::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("ClothProxyMeshFile"));
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
+
+    let named = fixture
+        .config
+        .root
+        .join("content/citadel_addons/demo/models/named_cloth.vmdl");
+    put(
+        &named,
+        r#"{ _class = "ClothProxyMeshFile" name = "skirt" filename = "models/proxy.dmx" }"#,
+    );
+    let ok = sdk::compile_resolved(
+        &fixture.config,
+        &CompileRequest {
+            addon: "demo".into(),
+            sources: vec![named],
+            ..CompileRequest::default()
+        },
+    )
+    .unwrap();
+    assert!(ok.success());
+}

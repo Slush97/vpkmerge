@@ -380,6 +380,7 @@ sheet = value("--contact-sheet") if "--contact-sheet" in args else None
 mods = [args[i+1] for i, arg in enumerate(args) if arg == "--mod"]
 orbit = "--no-ability" in args
 assert ("--turntable" in args) == (bool(mods) or orbit)
+assert ("--hotload" in args) == bool(mods)
 assert ("--no-confirm" in args) == bool(mods)
 if orbit:
     assert value("--studio") == "gray"
@@ -393,7 +394,7 @@ for path in [mp4, gif, sheet]:
         pathlib.Path(path).write_bytes(b"mock")
 print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"),
     ability=None if orbit else int(value("--ability")), studio="gray" if orbit else None, mods=mods, duration=float(value("--duration")),
-    width=1280, height=720, fps=60)))
+    width=1280, height=720, fps=60, **({"hotloaded": True} if mods else {}))))
 "#,
     )
     .unwrap();
@@ -412,6 +413,7 @@ print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"
     let result = &first["structuredContent"];
     assert_eq!(result["ability"], 1, "{first}");
     assert_eq!(result["duration"], 6.0);
+    assert_eq!(result["hotloaded"], false);
     assert_eq!(
         result["contactSheet"],
         json!(root.join("staging/test/contact.png"))
@@ -422,7 +424,7 @@ print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"
     let second = host.call(
         "capture_ability",
         &json!({
-            "hero":"haze","name":"second","mods":mods,"ability":3,"duration":4.5,
+            "hero":"haze","name":"second","hotload":true,"mods":mods,"ability":3,"duration":4.5,
             "pitch":-7,"yaw":20,"spawnDummy":true,"contactSheet":false,"turntable":true,"noConfirm":true
         }),
     );
@@ -430,6 +432,7 @@ print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"
     assert_eq!(result["mods"], json!(mods), "{second}");
     assert_eq!(result["ability"], 3);
     assert_eq!(result["duration"], 4.5);
+    assert_eq!(result["hotloaded"], true);
     assert_eq!(result["hero"], "haze");
     assert_eq!(
         result["mp4"],

@@ -254,6 +254,187 @@ class CaptureTests(unittest.TestCase):
         ])
         client.drain.assert_called_once_with(1.0)
 
+    def test_patch_gameinfo_addons(self):
+        retail = self.root / "retail.gi"
+        staged = self.root / "gameinfo.gi"
+        for config in ("", '  AddonConfig { "RestrictFlatFileAddonsToTools" "1" }\r\n'):
+            original = ('GameInfo\r\n{\r\n  SearchPaths\r\n  {\r\n    Game citadel\r\n  }\r\n'
+                        + config + '}\r\n').encode()
+            retail.write_bytes(original)
+            staged.unlink(missing_ok=True)
+            staged.symlink_to(retail)
+            capture.patch_gameinfo_addons(staged)
+            first = staged.read_bytes()
+            capture.patch_gameinfo_addons(staged)
+            self.assertEqual(staged.read_bytes(), first)
+            self.assertEqual(retail.read_bytes(), original)
+            self.assertEqual(first.count(b"AddonRoot\t\t\tcitadel_addons"), 1)
+            self.assertEqual(first.count(b"AddonConfig"), 1)
+            self.assertIn(b'"RestrictFlatFileAddonsToTools" "0"', first)
+            self.assertNotIn(b"\n", first.replace(b"\r\n", b""))
+
+    def test_hotload_addon_and_symlink_cleanup(self):
+        single, split, chunk = [self.root / name for name in
+                                ("a.vpk", "b_dir.vpk", "b_000.vpk")]
+        for path in (single, split, chunk):
+            path.write_text(path.name)
+        root = self.root / "citadel_addons"
+        root.symlink_to(self.root)
+        capture.prune_addons(self.root)
+        self.assertIsNone(capture.stage_hotload_addon(self.root, []))
+        self.assertFalse(root.exists())
+        name = capture.stage_hotload_addon(self.root, [single, split])
+        self.assertRegex(name, r"^hot_\d+_\d+$")
+        self.assertNotEqual(name, capture.stage_hotload_addon(self.root, [single]))
+        self.assertEqual((root / name / "pak01_dir.vpk").read_text(), single.name)
+        self.assertEqual((root / name / "pak02_dir.vpk").read_text(), split.name)
+        self.assertEqual((root / name / "pak02_000.vpk").resolve(), chunk)
+
+    def session_fixture(self):
+        args = capture.parse_args(["--hero", "chrono", "--out-mp4", str(self.root / "out.mp4"),
+                                   "--stage", str(self.root / "game"), "--hotload",
+                                   "--prefix", str(self.root / "prefix"), "--proton", str(self.root / "proton"),
+                                   "--retail", str(self.root / "retail")])
+        args.stage.mkdir()
+        log = self.root / "capture_engine.log"
+        log.write_text(f"Created physics for {args.map}\n")
+        state = dict(capture.session_config(args), pid=45678, pgid=45678, node_id=15,
+                     last_addon=None, studios_mounted=[], log_path=str(log))
+        capture.save_session(args.stage, state)
+        return args, state
+
+    def test_stop_cli_and_timeout(self):
+        args, state = self.session_fixture()
+        self.assertEqual(args.idle_timeout, 600)
+        argv = ["--stop-session", "--stage", str(args.stage), "--json"]
+        with contextlib.redirect_stderr(io.StringIO()):
+            for bad in ["nan", "inf", "0", "-1"]:
+                with self.assertRaises(SystemExit):
+                    capture.parse_args(argv + ["--idle-timeout", bad])
+            with self.assertRaises(SystemExit):
+                capture.parse_args(["--hotload"])
+        (args.stage / "citadel_addons/old").mkdir(parents=True)
+        (args.prefix / "pfx").mkdir(parents=True)
+        server = args.proton.parent / "files/bin/wineserver"
+        server.parent.mkdir(parents=True)
+        server.touch()
+        out = io.StringIO()
+        with patch.object(os, "kill"), patch.object(os, "killpg", side_effect=ProcessLookupError) as kill, \
+                patch.object(capture.time, "sleep"), patch.object(capture, "VConsoleClient") as console, \
+                patch.object(subprocess, "run") as run, contextlib.redirect_stdout(out):
+            capture.main(argv)
+            capture.main(argv)
+        self.assertEqual([json.loads(line) for line in out.getvalue().splitlines()],
+                         [{"stopped": True}, {"stopped": False}])
+        console.return_value.send_cmd.assert_called_once_with("quit")
+        kill.assert_called_once_with(state["pgid"], capture.signal.SIGTERM)
+        self.assertEqual(run.call_args.kwargs["env"]["WINEPREFIX"], str(args.prefix / "pfx"))
+        self.assertFalse(capture.session_path(args.stage).exists())
+        self.assertFalse((args.stage / "citadel_addons").exists())
+
+    def test_watchdog(self):
+        args, state = self.session_fixture()
+        with patch.object(capture, "stop_session") as stop, patch.object(os, "kill"), \
+                patch.object(capture.time, "time", return_value=state["updated_at"] + 600):
+            capture.watchdog(args.stage, state["pid"] + 1)
+            stop.assert_not_called()
+            capture.watchdog(args.stage, state["pid"])
+            stop.assert_called_once_with(args.stage)
+            capture.session_path(args.stage).unlink()
+            capture.watchdog(args.stage, state["pid"])
+            stop.assert_called_once()
+
+    def test_stale_session_checks(self):
+        args, state = self.session_fixture()
+        with patch.object(os, "kill") as kill, patch.object(subprocess, "check_output") as dump, \
+                patch.object(capture, "VConsoleClient", side_effect=OSError) as console:
+            dump.return_value = "[]"
+            self.assertIsNone(capture.reconnect(args, state))
+            dump.return_value = '[{"id":15,"type":"PipeWire:Interface:Node"}]'
+            args.studio = "dark"
+            self.assertIsNone(capture.reconnect(args, state))
+            args.studio = None
+            kill.side_effect = ProcessLookupError
+            self.assertIsNone(capture.reconnect(args, state))
+            console.assert_not_called()
+            kill.side_effect = None
+            self.assertIsNone(capture.reconnect(args, state))
+            console.assert_called_once()
+        with patch.object(capture.time, "monotonic", side_effect=[0, 1, 31]), \
+                patch.object(capture.time, "sleep"), self.assertRaisesRegex(RuntimeError, "Timed out"):
+            capture.switch_map(args, Mock(), state)
+        capture.session_path(args.stage).write_text("broken")
+        self.assertIsNone(capture.read_session(args.stage))
+
+    def test_hotload_lifecycle(self):
+        args, state = self.session_fixture()
+        capture.session_path(args.stage).unlink()
+        (args.retail / "citadel").mkdir(parents=True)
+        (args.retail / "citadel/gameinfo.gi").write_text("GameInfo\n{\n SearchPaths\n {\n Game citadel\n }\n}\n")
+        (self.root / "studios/maps").mkdir(parents=True)
+        for preset in ("gray", "dark"):
+            (self.root / f"studios/studio_{preset}_dir.vpk").write_text(preset)
+            (self.root / f"studios/maps/capture_studio_{preset}.vpk").touch()
+        mod = self.root / "skin.vpk"
+        mod.write_text("skin")
+        args.mods = [mod]
+        commands = []
+
+        def send(cmd):
+            commands.append(cmd)
+            if cmd.startswith("map "):
+                with Path(state["log_path"]).open("a") as log:
+                    log.write(f"Created physics for {cmd.split()[1]}\n")
+
+        def launch(cmd, **kwargs):
+            Path(state["log_path"]).write_text(f"Created physics for {args.map}\n")
+            return Mock(pid=45678 + game.call_count, **{"poll.return_value": None})
+
+        args.out_mp4.touch()
+        (self.root / "raw_pipewire.mkv").write_bytes(bytes(11000))
+        recorder = Mock(returncode=0, **{"poll.return_value": None, "communicate.return_value": ("", None)})
+        with patch.object(capture, "check_runtime_deps"), patch.object(capture.time, "sleep"), \
+                patch.object(capture, "select_h264_encoder", return_value=["x264enc"]), \
+                patch.object(capture, "start_watchdog") as watchdog, patch.object(os, "kill"), \
+                patch.object(os, "killpg", side_effect=ProcessLookupError), \
+                patch.object(capture, "node_active", return_value=True), \
+                patch.object(capture, "find_gamescope_pw_node", return_value=15), \
+                patch.object(capture, "VConsoleClient", return_value=Mock(send_cmd=send)), \
+                patch.object(subprocess, "Popen", side_effect=launch) as game, \
+                patch.object(capture, "start_pipewire_recorder", return_value=recorder), \
+                patch.object(capture, "finalize_outputs"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(capture.capture(args))
+            first = capture.read_session(args.stage)
+            self.assertEqual(first["studios_mounted"], ["gray", "dark"])
+            mounted = args.stage / "citadel/capture_mod"
+            self.assertEqual(len(list((mounted / "maps").glob("*.vpk"))), 2)
+            self.assertEqual((mounted / "pak02_dir.vpk").read_text(), "dark")
+            (mounted / "sentinel").touch()
+            args.studio, args.map = "dark", "capture_studio_dark"
+            self.assertTrue(capture.capture(args))
+            second = capture.read_session(args.stage)
+            self.assertIn(f"map {args.map} customgamemode={second['last_addon']}", commands)
+            root = args.stage / "citadel_addons"
+            self.assertFalse((root / first["last_addon"]).exists())
+            self.assertTrue((root / second["last_addon"]).is_dir())
+            args.mods = []
+            self.assertTrue(capture.capture(args))
+            self.assertIn(f"map {args.map}", commands)
+            self.assertEqual(list(root.iterdir()), [])
+            self.assertTrue((mounted / "sentinel").exists())
+            self.assertNotIn("quit", commands)
+            self.assertEqual(game.call_count, 1)
+            args.width = 1920
+            self.assertFalse(capture.capture(args))
+            self.assertEqual(capture.read_session(args.stage)["width"], 1920)
+            self.assertEqual(commands.count("quit"), 1)
+            args.hotload = False
+            self.assertFalse(capture.capture(args))
+            self.assertEqual(commands.count("quit"), 3)
+            self.assertEqual(game.call_count, 3)
+            self.assertEqual(watchdog.call_count, 2)
+            self.assertFalse(capture.session_path(args.stage).exists())
+
     def test_cli_and_json(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(capture, "capture", side_effect=lambda args: print("running")) as run, \
@@ -268,7 +449,7 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(json.loads(stdout.getvalue()), {
             "hero": "chrono", "studio": None, "ability": 3, "mods": ["one.vpk", "two_dir.vpk"],
             "mp4": "out.mp4", "gif": None, "contact_sheet": "out.png",
-            "duration": 6.0, "width": 1280, "height": 720, "fps": 60,
+            "duration": 6.0, "width": 1280, "height": 720, "fps": 60, "hotloaded": False,
         })
 
 

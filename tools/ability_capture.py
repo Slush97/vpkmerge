@@ -20,6 +20,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -153,6 +154,8 @@ def stage_capture_tree(retail: Path, stage: Path, mods: list[Path]):
     stage.mkdir(parents=True, exist_ok=True)
     for item in retail.iterdir():
         dst = stage / item.name
+        if item.name == "citadel_addons":
+            continue
         if item.name == "bin":
             # bin/win64 must be a real dir with deadlock.exe copied (1 MB) so
             # Source 2 resolves GAMEROOT to `stage`, not `retail`.
@@ -215,6 +218,10 @@ def stage_capture_tree(retail: Path, stage: Path, mods: list[Path]):
             dst_core.unlink()
         shutil.copyfile(retail / "core/gameinfo.gi", dst_core)
 
+    stage_vpks(cap_mod, mods)
+
+
+def stage_vpks(cap_mod, mods):
     for index, mod_vpk in enumerate(mods, 1):
         pak = f"pak{index:02d}"
         mod = mod_vpk.resolve(strict=True)
@@ -224,6 +231,58 @@ def stage_capture_tree(retail: Path, stage: Path, mods: list[Path]):
             for chunk in sorted(mod.parent.glob(f"{glob.escape(stem)}_[0-9][0-9][0-9].vpk")):
                 suffix = chunk.name[len(stem) :]
                 (cap_mod / f"{pak}{suffix}").symlink_to(chunk)
+
+
+def atomic_write(path, data):
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def patch_gameinfo_addons(gi_path: Path):
+    text = gi_path.read_bytes().decode("utf-8")
+    nl = "\r\n" if "\r\n" in text else "\n"
+    search = re.search(r'(?im)^([ \t]*)"?SearchPaths"?\s*\{([^}]*)', text)
+    if not search:
+        raise RuntimeError("Missing SearchPaths in staged gameinfo.gi")
+    if not re.search(r'(?im)^\s*"?AddonRoot"?\s+"?citadel_addons"?(?=\s|$)', search[2]):
+        pos = search.start(2)
+        entry = nl + search[1] + "\tAddonRoot\t\t\tcitadel_addons"
+        text = text[:pos] + entry + ("" if text[pos:].startswith(nl) else nl) + text[pos:]
+    config = re.search(r'(?im)^([ \t]*)"?AddonConfig"?\s*\{([^}]*)', text)
+    setting = '"RestrictFlatFileAddonsToTools" "0"'
+    if config:
+        body, count = re.subn(r'(?i)"?RestrictFlatFileAddonsToTools"?\s+"?\w+"?', setting, config[2])
+        if not count:
+            body = nl + config[1] + "\t" + setting + nl + config[2]
+        text = text[:config.start(2)] + body + text[config.end(2):]
+    else:
+        pos = text.rfind("}")
+        text = text[:pos] + f"\tAddonConfig{nl}\t{{{nl}\t\t{setting}{nl}\t}}{nl}" + text[pos:]
+    atomic_write(gi_path, text.encode())
+
+
+def prune_addons(stage):
+    root = stage / "citadel_addons"
+    if root.is_symlink():
+        root.unlink()
+    elif root.is_dir():
+        shutil.rmtree(root)
+
+
+def stage_hotload_addon(stage: Path, mods: list[Path]) -> str | None:
+    if not mods:
+        return None
+    root = stage / "citadel_addons"
+    stage_directory(root)
+    addon = root / f"hot_{os.getpid()}_{time.time_ns()}"
+    addon.mkdir()
+    stage_vpks(addon, mods)
+    return addon.name
 
 
 def find_gamescope_pw_node(launch_log: Path) -> int | None:
@@ -319,14 +378,18 @@ def contact_sheet(mp4, output):
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--hero", required=True, help="Hero name (e.g. chrono, hero_chrono, haze)")
+    ap.add_argument("--hotload", action="store_true", help="Keep and reuse a headless session for fast mod swaps")
+    ap.add_argument("--idle-timeout", type=float, default=600.0, help="Idle seconds before shutdown (default 600)")
+    ap.add_argument("--stop-session", action="store_true", help="Stop the persistent session for this stage")
+    ap.add_argument("--_watchdog", type=int, help=argparse.SUPPRESS)
+    ap.add_argument("--hero", help="Hero name (e.g. chrono, hero_chrono, haze)")
     ap.add_argument("--ability", type=int, default=1, choices=(1, 2, 3, 4), help="Ability slot 1..4")
     ap.add_argument("--mod", "--mod-vpk", dest="mods", type=Path, action="append",
                     default=[], help="Mount a single-file or *_dir.vpk mod (repeatable)")
     ap.add_argument("--contact-sheet", type=Path, help="Write a 3x2 PNG of keyframes")
     ap.add_argument("--spawn-dummy", action="store_true", help="Try to place a bot at the crosshair")
     ap.add_argument("--json", action="store_true", help="Print only result JSON to stdout")
-    ap.add_argument("--out-mp4", required=True, type=Path, help="Output MP4 path")
+    ap.add_argument("--out-mp4", type=Path, help="Output MP4 path")
     ap.add_argument("--out-gif", type=Path, help="Optional output GIF path")
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
@@ -348,6 +411,12 @@ def parse_args(argv=None):
     for flag in ("stage", "retail", "prefix", "proton", "steam"):
         ap.add_argument("--" + flag, type=Path)
     args = ap.parse_args(argv)
+    if not args.stop_session and args._watchdog is None and not (args.hero and args.out_mp4):
+        ap.error("--hero and --out-mp4 are required for capture")
+    if not 0 < args.port <= 65535 or min(args.width, args.height, args.fps) <= 0:
+        ap.error("expected a valid port and positive width, height and fps")
+    if not math.isfinite(args.idle_timeout) or args.idle_timeout <= 0:
+        ap.error("--idle-timeout must be finite and positive")
     if args.no_ability and not args.turntable:
         ap.error("--no-ability requires --turntable")
     if not math.isfinite(args.duration) or args.duration <= 0:
@@ -366,16 +435,27 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     validate_stage(args.retail.resolve(), args.stage)
+    if args._watchdog is not None:
+        return watchdog(args.stage, args._watchdog)
+    if args.stop_session:
+        with capture_lock(args.stage):
+            stopped = stop_session(args.stage)
+        print(json.dumps({"stopped": stopped}) if args.json else
+              ("Stopped capture session" if stopped else "No capture session"))
+        return
     with capture_lock(args.stage), contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
-        capture(args)
+        hotloaded = capture(args)
         if args.contact_sheet:
             contact_sheet(args.out_mp4, args.contact_sheet)
+        if args.hotload and (state := read_session(args.stage)):
+            # Start the idle interval after encoding and contact-sheet generation.
+            save_session(args.stage, state)
     if args.json:
         print(json.dumps(dict(mp4=args.out_mp4, gif=args.out_gif, contact_sheet=args.contact_sheet,
                               hero=args.hero, studio=args.studio, mods=args.mods,
                               ability=None if args.no_ability else args.ability,
                               duration=args.duration, width=args.width, height=args.height,
-                              fps=args.fps), default=str))
+                              fps=args.fps, hotloaded=bool(hotloaded)), default=str))
 
 
 def spawn_dummy(client):
@@ -437,27 +517,202 @@ def record_action(client, args, recording_start):
 
 
 def stage_capture_assets(args):
-    if not args.studio:
-        stage_capture_tree(args.retail, args.stage, args.mods)
-        return
     root = Path(os.environ.get("DEADLOCK_CAPTURE_STUDIOS") or args.stage.parent / "studios")
-    materials = root / f"studio_{args.studio}_dir.vpk"
-    room = root / "maps" / f"{args.map}.vpk"
-    for path in (room, materials):
-        if not path.is_file():
-            raise FileNotFoundError(f"Missing studio file {path}. Check DEADLOCK_CAPTURE_STUDIOS.")
-    stage_capture_tree(args.retail, args.stage, [*args.mods, materials])
+    mods = [] if args.hotload else args.mods.copy()
+    rooms = {}
+    for preset in ("gray", "dark"):
+        if not args.hotload and args.studio != preset:
+            continue
+        materials = root / f"studio_{preset}_dir.vpk"
+        room = root / "maps" / f"capture_studio_{preset}.vpk"
+        missing = next((p for p in (room, materials) if not p.is_file()), None)
+        if missing:
+            if args.studio == preset:
+                raise FileNotFoundError(f"Missing studio file {missing}. Check DEADLOCK_CAPTURE_STUDIOS.")
+            continue
+        rooms[preset] = room
+        mods.append(materials)
+    stage_capture_tree(args.retail, args.stage, mods)
+    if args.hotload:
+        prune_addons(args.stage)
+        stage_directory(args.stage / "citadel_addons")
+        patch_gameinfo_addons(args.stage / "citadel/gameinfo.gi")
     # Source 2 opens map archives by name. Keep them off the retail maps symlink.
-    maps = args.stage / "citadel/capture_mod/maps"
-    maps.mkdir()
-    shutil.copyfile(room, maps / room.name)
+    if rooms:
+        maps = args.stage / "citadel/capture_mod/maps"
+        maps.mkdir()
+        for room in rooms.values():
+            shutil.copyfile(room, maps / room.name)
+    return list(rooms)
 
 
-def capture(args):
-    check_runtime_deps()
-    encoder = select_h264_encoder()
-    hero = args.hero if args.hero.startswith("hero_") else f"hero_{args.hero}"
-    stage_capture_assets(args)
+def session_path(stage):
+    return stage.parent / "capture_session.json"
+
+
+def session_config(args):
+    return dict(width=args.width, height=args.height, fps=args.fps, port=args.port,
+                retail=str(args.retail.resolve()), prefix=str(args.prefix), proton=str(args.proton))
+
+
+def save_session(stage, state):
+    state["updated_at"] = time.time()
+    atomic_write(session_path(stage), json.dumps(state).encode())
+
+
+def read_session(stage):
+    try:
+        state = json.loads(session_path(stage).read_bytes())
+        if not isinstance(state, dict):
+            return None
+        for key in ("pid", "pgid", "port", "width", "height", "fps"):
+            if type(state[key]) is not int or not 0 < state[key] < 2**31:
+                return None
+        if state["pid"] <= 1 or state["pid"] != state["pgid"] or state["port"] > 65535:
+            return None
+        if any(not Path(state[k]).is_absolute() for k in ("retail", "prefix", "proton")):
+            return None
+        if state["log_path"] != str(stage.parent / "capture_engine.log"):
+            return None
+        if not isinstance(state["studios_mounted"], list):
+            return None
+        if state["last_addon"] is not None and not re.fullmatch(r"hot_\d+_\d+", state["last_addon"]):
+            return None
+        if state["node_id"] is not None and type(state["node_id"]) is not int:
+            return None
+        if not math.isfinite(state["updated_at"]) or not 0 < state.get("idle_timeout", 600) < math.inf:
+            return None
+        return state
+    except (FileNotFoundError, ValueError, TypeError, KeyError, OverflowError):
+        return None
+
+
+def process_start(pid):
+    # Linux /proc field 22 disambiguates PID reuse after a crash or reboot.
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def session_alive(state):
+    try:
+        os.kill(state["pid"], 0)
+        return not state.get("started") or process_start(state["pid"]) == state["started"]
+    except OSError:
+        return False
+
+
+def node_active(node_id):
+    try:
+        nodes = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=3))
+        return any(node.get("id") == node_id and node.get("type") == "PipeWire:Interface:Node"
+                   and node.get("info", {}).get("state") != "error" for node in nodes)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def reconnect(args, state):
+    if (not args.hotload or any(state[k] != v for k, v in session_config(args).items())
+            or (args.studio and args.studio not in state["studios_mounted"])
+            or not Path(state["log_path"]).is_file() or state["node_id"] is None
+            or not session_alive(state) or not node_active(state["node_id"])):
+        return None
+    try:
+        return VConsoleClient("127.0.0.1", state["port"])
+    except OSError:
+        return None
+
+
+def shutdown(state, client=None, proc=None):
+    alive = proc is not None or session_alive(state)
+    if alive and client is None and proc is None:
+        with contextlib.suppress(OSError):
+            client = VConsoleClient("127.0.0.1", state["port"])
+    if client:
+        with contextlib.suppress(OSError):
+            client.send_cmd("quit")
+            time.sleep(0.5)
+        client.close()
+    if alive:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(state["pgid"], signal.SIGTERM)
+            if proc is not None:
+                try:
+                    proc.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    os.killpg(state["pgid"], signal.SIGKILL)
+                    proc.wait(timeout=3)
+            else:
+                for _ in range(60):
+                    os.killpg(state["pgid"], 0)
+                    time.sleep(0.1)
+                os.killpg(state["pgid"], signal.SIGKILL)
+    wineserver = Path(state["proton"]).parent / "files/bin/wineserver"
+    prefix = Path(state["prefix"]) / "pfx"
+    if wineserver.is_file() and prefix.is_dir():
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run([str(wineserver), "-k"], env=dict(os.environ, WINEPREFIX=str(prefix)),
+                           stdout=subprocess.DEVNULL, timeout=10, check=False)
+    return alive
+
+
+def clear_session(stage):
+    session_path(stage).unlink(missing_ok=True)
+    prune_addons(stage)
+
+
+def stop_session(stage):
+    state = read_session(stage)
+    stopped = shutdown(state) if state else False
+    clear_session(stage)
+    return stopped
+
+
+def watchdog(stage, pid):
+    while True:
+        with capture_lock(stage):
+            state = read_session(stage)
+            if not state or state["pid"] != pid:
+                return
+            remaining = state.get("idle_timeout", 600) - (time.time() - state["updated_at"])
+            if remaining <= 0 or not session_alive(state):
+                stop_session(stage)
+                return
+        time.sleep(min(5, remaining))
+
+
+def start_watchdog(stage, pid):
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--_watchdog", str(pid),
+                      "--stage", str(stage)], start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def switch_map(args, client, state):
+    addon = stage_hotload_addon(args.stage, args.mods)
+    with Path(state["log_path"]).open("rb") as log:
+        log.seek(0, os.SEEK_END)
+        client.send_cmd(f"map {args.map}" + (f" customgamemode={addon}" if addon else ""))
+        marker = f"Created physics for {args.map}".encode()
+        deadline = time.monotonic() + 30
+        tail = b""
+        while time.monotonic() < deadline:
+            tail += log.read()
+            if marker in tail:
+                break
+            tail = tail[-len(marker):]
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(f"Timed out waiting for map {args.map}")
+    root = args.stage / "citadel_addons"
+    if state["last_addon"] and not root.is_symlink():
+        previous = root / state["last_addon"]
+        if previous.is_dir():
+            shutil.rmtree(previous)
+    state["last_addon"] = addon
+
+
+def launch_game(args):
     args.prefix.mkdir(parents=True, exist_ok=True)
 
     log_path = args.stage.parent / "capture_engine.log"
@@ -496,120 +751,155 @@ def capture(args):
         "+map", args.map,
     ]
 
-    raw_mp4 = args.stage.parent / "raw_pipewire.mkv"
-    gst_proc = None
-    client = None
     with launch_log.open("wb") as lfh:
-        proc = subprocess.Popen(cmd, cwd=exe.parent, env=env, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
+        return subprocess.Popen(cmd, cwd=exe.parent, env=env, stdin=subprocess.DEVNULL,
+                                stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def await_game(args, proc):
+    log_path = args.stage.parent / "capture_engine.log"
+    launch_log = args.stage.parent / "capture_launch.log"
+    client = None
+    # 1. Wait for gamescope PipeWire node ID and map load
+    node_id = None
+    map_ready = False
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 60:
+        if proc.poll() is not None:
+            raise RuntimeError(f"deadlock.exe exited early rc={proc.returncode}; see {launch_log}")
+        if node_id is None:
+            node_id = find_gamescope_pw_node(launch_log)
+            if node_id is not None:
+                print(f"[capture] Gamescope PipeWire node ID={node_id}", flush=True)
+        if not map_ready and log_path.is_file():
+            ltxt = log_path.read_text(errors="replace")
+            if f"Created physics for {args.map}" in ltxt:
+                map_ready = True
+        if node_id is not None and map_ready:
+            break
+        time.sleep(0.3)
+    if node_id is None or not map_ready:
+        raise RuntimeError(f"Timed out waiting for gamescope node ({node_id}) and map load ({map_ready})")
+
+    # 2. Connect to VConsole2 and set up hero + camera
+    for _ in range(30):
         try:
-            # 1. Wait for gamescope PipeWire node ID and map load
-            node_id = None
-            map_ready = False
-            t0 = time.monotonic()
-            while time.monotonic() - t0 < 60:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"deadlock.exe exited early rc={proc.returncode}; see {launch_log}")
-                if node_id is None:
-                    node_id = find_gamescope_pw_node(launch_log)
-                    if node_id is not None:
-                        print(f"[capture] Gamescope PipeWire node ID={node_id}", flush=True)
-                if not map_ready and log_path.is_file():
-                    ltxt = log_path.read_text(errors="replace")
-                    if f"Created physics for {args.map}" in ltxt:
-                        map_ready = True
-                if node_id is not None and map_ready:
-                    break
-                time.sleep(0.3)
-            if node_id is None or not map_ready:
-                raise RuntimeError(f"Timed out waiting for gamescope node ({node_id}) and map load ({map_ready})")
+            client = VConsoleClient("127.0.0.1", args.port)
+            break
+        except OSError:
+            time.sleep(0.3)
+    if client is None:
+        raise RuntimeError(f"Could not connect to VConsole2 on port {args.port}")
 
-            # 2. Connect to VConsole2 and set up hero + camera
-            for _ in range(30):
-                try:
-                    client = VConsoleClient("127.0.0.1", args.port)
-                    break
-                except OSError:
-                    time.sleep(0.3)
-            if client is None:
-                raise RuntimeError(f"Could not connect to VConsole2 on port {args.port}")
+    return client, node_id
 
-            client.drain(1.5)
-            print(f"[capture] Selecting {hero} and unlocking abilities...", flush=True)
-            client.send_cmd("sv_cheats 1")
-            client.send_cmd("citadel_hero_testing_enabled 1")
-            client.send_cmd(f"selecthero {hero}")
-            client.drain(3.0)
-            client.send_cmd("citadel_hero_testing_give_abilities")
-            client.send_cmd("citadel_ability_cooldown_max 1")
-            client.send_cmd("citadel_camera_overrides_enabled 0")
-            if args.keep_hud:
-                client.send_cmd("citadel_hud_visible 1")
+
+def record_clip(args, client, node_id, encoder, raw_mp4):
+    hero = args.hero if args.hero.startswith("hero_") else f"hero_{args.hero}"
+    gst_proc = None
+    try:
+        if args.hotload:
+            client.send_cmd("citadel_camera_inspect_mode 0")
+            if not args.studio and not args.keep_hud:
                 client.send_cmd("cl_drawhud 1")
                 client.send_cmd("r_drawpanorama 1")
-            else:
-                client.send_cmd("citadel_hud_visible 0")
-                if args.studio:
-                    client.send_cmd("cl_drawhud 0")
-                    client.send_cmd("r_drawpanorama 0")
-            if args.studio and not args.turntable:
-                set_camera(client, 205, -88, 96, 78)
-            client.send_cmd(f"setang {args.pitch} {args.yaw} 0")
-            if args.spawn_dummy:
-                spawn_dummy(client)
-            for extra in args.extra_cmd:
-                client.send_cmd(extra)
-            client.drain(1.0)
+        print(f"[capture] Selecting {hero} and unlocking abilities...", flush=True)
+        client.send_cmd("sv_cheats 1")
+        client.send_cmd("citadel_hero_testing_enabled 1")
+        client.send_cmd(f"selecthero {hero}")
+        client.drain(3.0)
+        client.send_cmd("citadel_hero_testing_give_abilities")
+        client.send_cmd("citadel_ability_cooldown_max 1")
+        client.send_cmd("citadel_camera_overrides_enabled 0")
+        if args.keep_hud:
+            client.send_cmd("citadel_hud_visible 1")
+            client.send_cmd("cl_drawhud 1")
+            client.send_cmd("r_drawpanorama 1")
+        else:
+            client.send_cmd("citadel_hud_visible 0")
+            if args.studio:
+                client.send_cmd("cl_drawhud 0")
+                client.send_cmd("r_drawpanorama 0")
+        if args.studio and not args.turntable:
+            set_camera(client, 205, -88, 96, 78)
+        client.send_cmd(f"setang {args.pitch} {args.yaw} 0")
+        if args.spawn_dummy:
+            spawn_dummy(client)
+        for extra in args.extra_cmd:
+            client.send_cmd(extra)
+        client.drain(1.0)
 
-            # 3. Start GStreamer H.264 PipeWire recording (unpauses gamescope swapchain!)
-            print(f"[capture] Starting PipeWire {encoder[0]} recording (node {node_id})...", flush=True)
-            gst_proc = start_pipewire_recorder(node_id, raw_mp4, encoder)
-            recording_start = time.monotonic()
-            time.sleep(1.5)
-            if gst_proc.poll() is not None:
-                raise RuntimeError(f"GStreamer exited early: {gst_proc.stdout.read()}")
+        # 3. Start GStreamer H.264 PipeWire recording (unpauses gamescope swapchain!)
+        print(f"[capture] Starting PipeWire {encoder[0]} recording (node {node_id})...", flush=True)
+        gst_proc = start_pipewire_recorder(node_id, raw_mp4, encoder)
+        recording_start = time.monotonic()
+        time.sleep(1.5)
+        if gst_proc.poll() is not None:
+            raise RuntimeError(f"GStreamer exited early: {gst_proc.stdout.read()}")
 
-            # 4. Trim the walk and camera setup from turntable clips.
-            trim_start = record_action(client, args, recording_start)
+        # 4. Trim the walk and camera setup from turntable clips.
+        trim_start = record_action(client, args, recording_start)
 
-            # 5. Cleanly finalize MP4 via SIGINT (GStreamer -e sends EOS)
-            gst_proc.send_signal(signal.SIGINT)
-            gst_out, _ = gst_proc.communicate(timeout=15)
-            if gst_proc.returncode not in (0, -2, 2):
-                print("GStreamer output:", gst_out, file=sys.stderr)
-            gst_proc = None
+        # 5. Cleanly finalize MP4 via SIGINT (GStreamer -e sends EOS)
+        gst_proc.send_signal(signal.SIGINT)
+        gst_out, _ = gst_proc.communicate(timeout=15)
+        if gst_proc.returncode not in (0, -2, 2):
+            print("GStreamer output:", gst_out, file=sys.stderr)
+        gst_proc = None
 
-            if args.studio or args.turntable:
-                # Camera overrides are archived across launches.
+        return trim_start
+    finally:
+        if args.hotload or args.studio or args.turntable:
+            with contextlib.suppress(OSError):
                 client.send_cmd("citadel_camera_overrides_enabled 0")
-            client.send_cmd("quit")
-            time.sleep(1.0)
-        finally:
-            if client:
-                if args.studio or args.turntable:
-                    with contextlib.suppress(OSError):
-                        client.send_cmd("citadel_camera_overrides_enabled 0")
-                client.close()
-            # Stop the separate gamescope session before any potentially slow recorder wait.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGTERM)
-            if gst_proc and gst_proc.poll() is None:
-                gst_proc.send_signal(signal.SIGINT)
-                try:
-                    gst_proc.wait(timeout=5)
-                except Exception:
-                    gst_proc.kill()
+        if gst_proc and gst_proc.poll() is None:
+            gst_proc.send_signal(signal.SIGINT)
             try:
-                proc.wait(timeout=6)
-            except Exception:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    pass
-            wineserver = args.proton.parent / "files/bin/wineserver"
-            if wineserver.is_file() and (args.prefix / "pfx").is_dir():
-                wenv = env.copy()
-                wenv["WINEPREFIX"] = str(args.prefix / "pfx")
-                subprocess.run([str(wineserver), "-k"], env=wenv, stdout=subprocess.DEVNULL, timeout=10, check=False)
+                gst_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                gst_proc.kill()
+                gst_proc.wait()
+
+
+def capture(args):
+    state = read_session(args.stage)
+    client = reconnect(args, state) if state else None
+    reused = client is not None
+    if not reused and session_path(args.stage).exists():
+        stop_session(args.stage)
+    proc = None
+    keep_alive = False
+    raw_mp4 = args.stage.parent / "raw_pipewire.mkv"
+    try:
+        check_runtime_deps()
+        encoder = select_h264_encoder()
+        if not reused:
+            studios = stage_capture_assets(args)
+            state = dict(session_config(args), idle_timeout=args.idle_timeout,
+                         node_id=None, studios_mounted=studios, last_addon=None,
+                         log_path=str(args.stage.parent / "capture_engine.log"))
+            proc = launch_game(args)
+            state.update(pid=proc.pid, pgid=proc.pid, started=process_start(proc.pid))
+            if args.hotload:
+                # Publish before waiting for boot so the watchdog can recover an interrupted launch.
+                save_session(args.stage, state)
+                start_watchdog(args.stage, proc.pid)
+            client, state["node_id"] = await_game(args, proc)
+            client.drain(1.5)
+        if reused or (args.hotload and args.mods):
+            switch_map(args, client, state)
+        trim_start = record_clip(args, client, state["node_id"], encoder, raw_mp4)
+        if args.hotload:
+            state["idle_timeout"] = args.idle_timeout
+            save_session(args.stage, state)
+            keep_alive = True
+    finally:
+        if keep_alive:
+            client.close()
+        elif proc is not None or client is not None:
+            shutdown(state, client, proc)
+            if args.hotload:
+                clear_session(args.stage)
 
     if not raw_mp4.is_file() or raw_mp4.stat().st_size < 10_000:
         raise RuntimeError(f"PipeWire capture produced empty/missing {raw_mp4}")
@@ -619,6 +909,7 @@ def capture(args):
     print(f"[capture] Wrote MP4: {args.out_mp4} ({args.out_mp4.stat().st_size} bytes)")
     if args.out_gif:
         print(f"[capture] Wrote GIF: {args.out_gif} ({args.out_gif.stat().st_size} bytes)")
+    return reused
 
 
 if __name__ == "__main__":

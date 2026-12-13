@@ -2297,6 +2297,8 @@ pub enum StudioPreset {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CaptureAbilityParams {
+    /// Keep a headless session available for fast mod swaps, default false.
+    pub hotload: Option<bool>,
     /// Hero display name or internal codename (e.g. chrono).
     pub hero: String,
     /// Ability slot 1 through 4, default 1.
@@ -2333,6 +2335,9 @@ pub struct CaptureAbilityParams {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CapturedAbility {
+    /// True when this capture reused an existing session.
+    #[serde(default)]
+    pub hotloaded: bool,
     pub mp4: PathBuf,
     pub gif: PathBuf,
     #[serde(alias = "contact_sheet")]
@@ -2512,17 +2517,16 @@ impl Engine {
         if let Some(path) = &sheet {
             cmd.arg("--contact-sheet").arg(path);
         }
-        if p.spawn_dummy.unwrap_or(false) {
-            cmd.arg("--spawn-dummy");
-        }
-        if p.turntable.unwrap_or(false) {
-            cmd.arg("--turntable");
-        }
-        if p.no_ability.unwrap_or(false) {
-            cmd.arg("--no-ability");
-        }
-        if p.no_confirm.unwrap_or(false) {
-            cmd.arg("--no-confirm");
+        for (enabled, flag) in [
+            (p.hotload, "--hotload"),
+            (p.spawn_dummy, "--spawn-dummy"),
+            (p.turntable, "--turntable"),
+            (p.no_ability, "--no-ability"),
+            (p.no_confirm, "--no-confirm"),
+        ] {
+            if enabled.unwrap_or(false) {
+                cmd.arg(flag);
+            }
         }
         std::fs::create_dir_all(staging)?;
         std::fs::create_dir(&run)
@@ -2832,6 +2836,24 @@ mod tests {
             add_capture_studio(&mut cmd, params.studio);
             assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--studio", preset]);
         }
+    }
+
+    #[test]
+    fn capture_hotload_json() {
+        let params: CaptureAbilityParams = serde_json::from_value(
+            serde_json::json!({"hero":"chrono", "name":"skin", "hotload":true}),
+        )
+        .unwrap();
+        assert_eq!(params.hotload, Some(true));
+        let mut output = serde_json::json!({
+            "mp4":"a.mp4", "gif":"a.gif", "hero":"chrono", "mods":[],
+            "duration":6, "width":1280, "height":720, "fps":60
+        });
+        let legacy: CapturedAbility = serde_json::from_value(output.clone()).unwrap();
+        assert!(!legacy.hotloaded);
+        output["hotloaded"] = true.into();
+        let reused: CapturedAbility = serde_json::from_value(output).unwrap();
+        assert!(reused.hotloaded);
     }
 
     #[test]

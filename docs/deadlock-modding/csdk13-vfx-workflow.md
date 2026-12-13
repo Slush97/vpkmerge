@@ -100,6 +100,28 @@ Capture runs sharing a stage queue on `.capture.lock`. Compare against a
 vanilla run with the same camera angles. Check the six frames for landing,
 peak opacity and fade, then watch the MP4 for transient flips or flicker.
 
+### Fast hot-load iteration
+
+Use `--hotload` on each run to keep one headless game running across captures.
+The first run boots normally and mounts both available studios. Later runs
+switch staged addons via VConsole2 in about 1.2 seconds, plus time for hero
+setup, recording and encoding. Omit `--mod` to return to vanilla.
+
+```sh
+deadlock-capture-ability --hotload --hero chrono --mod /absolute/pulse_dir.vpk --out-mp4 pulse.mp4
+deadlock-capture-ability --hotload --hero chrono --out-mp4 vanilla.mp4
+deadlock-capture-ability --stop-session
+```
+
+For MCP `capture_ability`, pass `{"hero":"chrono","name":"pulse-v3","hotload":true}`
+with a fresh name per run. In both interfaces, `hotloaded` is true only when
+a live session was reused. A one-shot capture stops the session first.
+
+The session shuts down after 600 idle seconds. Set `--idle-timeout SECS`
+on a hot-load capture to change that interval, or use `--stop-session` with
+the same `--stage` to stop immediately. Session reuse requires `pw-dump`
+to verify the gamescope stream.
+
 ### Blank studio
 
 Use `--studio gray` for a neutral skin turntable or `--studio dark` for

@@ -348,7 +348,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Launch headless Deadlock in an isolated Linux capture stage, optionally orbit the hero 360° with turntable=true before casting from a front three-quarter view, use optional VPKs and save MP4, GIF and optional 3x2 contact sheet. Requires Proton, gamescope, PipeWire, GStreamer NVENC and FFmpeg.",
+        description = "Launch headless Deadlock in an isolated Linux capture stage with optional gray or dark studio, optionally orbit the hero 360° with turntable=true before casting from a front three-quarter view, use optional VPKs and save MP4, GIF and optional 3x2 contact sheet. Requires Proton, gamescope, PipeWire, GStreamer NVENC and FFmpeg.",
         annotations(destructive_hint = false, open_world_hint = false)
     )]
     async fn capture_ability(

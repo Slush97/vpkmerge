@@ -96,6 +96,24 @@ Capture runs sharing a stage queue on `.capture.lock`. Compare against a
 vanilla run with the same camera angles. Check the six frames for landing,
 peak opacity and fade, then watch the MP4 for transient flips or flicker.
 
+### Blank studio
+
+Use `--studio gray` for a neutral skin turntable or `--studio dark` for
+glowing effects. The equivalent MCP field is `"studio": "gray"` or
+`"studio": "dark"`. Omit it to keep the default map. The CLI accepts
+either `--studio` or `--map`.
+
+```sh
+deadlock-capture-ability --hero yamato --turntable --studio gray --mod /absolute/skin_dir.vpk --out-mp4 skin.mp4
+deadlock-capture-ability --hero chrono --studio dark --pitch 24 --yaw 44 --mod /absolute/pulse_dir.vpk --out-mp4 pulse.mp4
+```
+
+Run `python3 build_studios.py` in the local studios directory with CSDK 13,
+Proton and Pillow installed. Each preset needs both `studio_<preset>_dir.vpk`
+and `maps/capture_studio_<preset>.vpk`. The helper looks in `studios` beside
+the stage directory, or in `DEADLOCK_CAPTURE_STUDIOS` when set. User mods
+retain their mount order and are listed separately from the studio in JSON.
+
 ### Hero skin turntable
 
 Call `capture_ability` with `{"hero":"chrono","name":"skin-v1","turntable":true}`

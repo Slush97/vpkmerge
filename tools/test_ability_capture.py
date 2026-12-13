@@ -63,6 +63,43 @@ class CaptureTests(unittest.TestCase):
         capture.stage_capture_tree(retail, stage, [])
         self.assertEqual(list(mount.iterdir()), [])
 
+    def test_studio_mounts_alongside_mods(self):
+        retail = self.root / "retail"
+        (retail / "citadel").mkdir(parents=True)
+        (retail / "citadel/gameinfo.gi").write_text("Game citadel\n")
+        mod = self.root / "skin.vpk"
+        mod.write_bytes(b"skin")
+        stage = self.root / "game"
+        for preset, folder in [("gray", "studios"), ("dark", "custom")]:
+            root = self.root / folder
+            if folder == "custom":
+                os.environ["DEADLOCK_CAPTURE_STUDIOS"] = str(root)
+            args = capture.parse_args(["--hero", "chrono", "--studio", preset, "--stage", str(stage),
+                                       "--retail", str(retail), "--mod", str(mod), "--out-mp4", "x.mp4"])
+            self.assertEqual(args.map, f"capture_studio_{preset}")
+            with self.assertRaisesRegex(FileNotFoundError, "DEADLOCK_CAPTURE_STUDIOS"):
+                capture.stage_capture_assets(args)
+            (root / "maps").mkdir(parents=True)
+            (root / "maps" / f"{args.map}.vpk").write_text(preset)
+            (root / f"studio_{preset}_dir.vpk").write_bytes(b"matte")
+            capture.stage_capture_assets(args)
+            mounted = stage / "citadel/capture_mod"
+            self.assertEqual((mounted / "pak01_dir.vpk").read_bytes(), b"skin")
+            self.assertEqual((mounted / "pak02_dir.vpk").read_bytes(), b"matte")
+            self.assertEqual(list((mounted / "maps").iterdir()), [mounted / "maps" / f"{args.map}.vpk"])
+            self.assertEqual(args.mods, [mod])
+
+    def test_studio_cli(self):
+        argv = ["--hero", "chrono", "--out-mp4", "out.mp4", "--stage", str(self.root / "game")]
+        with contextlib.redirect_stderr(io.StringIO()):
+            for flags in [["--studio", "red"], ["--studio", "dark", "--map", "other"]]:
+                with self.assertRaises(SystemExit):
+                    capture.parse_args(argv + flags)
+        stdout = io.StringIO()
+        with patch.object(capture, "capture"), contextlib.redirect_stdout(stdout):
+            capture.main(argv + ["--studio", "gray", "--json"])
+        self.assertEqual(json.loads(stdout.getvalue())["studio"], "gray")
+
     def test_lock_blocks_second_caller(self):
         waiting = threading.Event()
         entered = threading.Event()
@@ -111,6 +148,16 @@ class CaptureTests(unittest.TestCase):
                                  + ([] if orbit_only else ["citadel_camera_inspect_mode 2",
                                     "+in_ability3", "-in_ability3", "+attack", "-attack"]))
 
+    def test_studio_turntable_frames_full_body(self):
+        args = capture.parse_args(["--hero", "yamato", "--out-mp4", "skin.mp4",
+                                   "--turntable", "--studio", "gray"])
+        client = Mock()
+        with patch.object(capture.time, "sleep"):
+            capture.record_action(client, args, 0)
+        commands = [call.args[0] for call in client.send_cmd.call_args_list]
+        self.assertIn("citadel_camera_override_x_offset -128", commands)
+        self.assertIn("citadel_camera_override_pivot_z_offset 48", commands)
+
     def test_standard_cast_does_not_orbit(self):
         args = capture.parse_args(["--hero", "chrono", "--out-mp4", "cast.mp4", "--no-confirm"])
         client = Mock()
@@ -131,7 +178,7 @@ class CaptureTests(unittest.TestCase):
         sheet.assert_called_once_with(Path("out.mp4"), Path("out.png"))
         self.assertEqual(stderr.getvalue(), "running\n")
         self.assertEqual(json.loads(stdout.getvalue()), {
-            "hero": "chrono", "ability": 3, "mods": ["one.vpk", "two_dir.vpk"],
+            "hero": "chrono", "studio": None, "ability": 3, "mods": ["one.vpk", "two_dir.vpk"],
             "mp4": "out.mp4", "gif": None, "contact_sheet": "out.png",
             "duration": 6.0, "width": 1280, "height": 720, "fps": 60,
         })

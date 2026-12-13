@@ -2362,6 +2362,8 @@ pub struct CaptureAbilityParams {
     pub name: String,
     /// Absolute paths to VPKs in mount order.
     pub mods: Option<Vec<PathBuf>>,
+    /// Blank studio preset, gray for skins or dark for effects.
+    pub studio: Option<String>,
     /// Seconds after casting, default 6.
     pub duration: Option<f32>,
     /// Downward camera angle in degrees.
@@ -2388,12 +2390,24 @@ pub struct CapturedAbility {
     pub hero: String,
     pub ability: u8,
     pub mods: Vec<PathBuf>,
+    pub studio: Option<String>,
     pub duration: f32,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     #[serde(skip_deserializing)]
     pub next_call: String,
+}
+
+fn add_capture_studio(cmd: &mut std::process::Command, studio: Option<&str>) -> Result<()> {
+    if let Some(preset) = studio {
+        ensure!(
+            matches!(preset, "gray" | "dark"),
+            "studio must be gray or dark"
+        );
+        cmd.arg("--studio").arg(preset);
+    }
+    Ok(())
 }
 
 impl Engine {
@@ -2440,6 +2454,7 @@ impl Engine {
         );
         let staging = &self.config.staging;
         let mut cmd = self.capture_command()?;
+        add_capture_studio(&mut cmd, p.studio.as_deref())?;
         let run = staging.join(&p.name);
         let mp4 = run.join("capture.mp4");
         let gif = run.join("capture.gif");
@@ -2779,6 +2794,23 @@ fn slug(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_studio_arguments() {
+        let mut cmd = std::process::Command::new("capture");
+        add_capture_studio(&mut cmd, None).unwrap();
+        assert!(add_capture_studio(&mut cmd, Some("blue")).is_err());
+        assert_eq!(cmd.get_args().count(), 0);
+        for preset in ["gray", "dark"] {
+            let mut cmd = std::process::Command::new("capture");
+            let params: CaptureAbilityParams = serde_json::from_value(
+                serde_json::json!({"hero":"chrono", "name":"skin", "studio":preset}),
+            )
+            .unwrap();
+            add_capture_studio(&mut cmd, params.studio.as_deref()).unwrap();
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--studio", preset]);
+        }
+    }
 
     #[test]
     fn capture_turntable_is_opt_in() {

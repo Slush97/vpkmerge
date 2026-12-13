@@ -307,7 +307,9 @@ def parse_args(argv=None):
     ap.add_argument("--turntable", action="store_true", help="Orbit the hero for six seconds before casting")
     ap.add_argument("--no-ability", action="store_true", help="Record only the turntable orbit")
     ap.add_argument("--no-confirm", action="store_true", help="Skip +attack confirm click after ability press")
-    ap.add_argument("--map", default="new_player_basics")
+    location = ap.add_mutually_exclusive_group()
+    location.add_argument("--map", default="new_player_basics")
+    location.add_argument("--studio", choices=("gray", "dark"), help="Load a blank capture studio")
     ap.add_argument("--keep-hud", action="store_true")
     ap.add_argument("--extra-cmd", action="append", default=[])
     ap.add_argument("--port", type=int, default=29010)
@@ -320,6 +322,8 @@ def parse_args(argv=None):
         ap.error("duration must be finite and positive")
     stage, prefix = capture_paths()
     args.stage = (args.stage or stage).resolve()
+    if args.studio:
+        args.map = f"capture_studio_{args.studio}"
     args.prefix = (args.prefix or prefix).resolve()
     args.steam = (args.steam or steam_root()).resolve()
     args.retail = args.retail or steam_app(args.steam, "Deadlock/game")
@@ -336,9 +340,17 @@ def main(argv=None):
             contact_sheet(args.out_mp4, args.contact_sheet)
     if args.json:
         print(json.dumps(dict(mp4=args.out_mp4, gif=args.out_gif, contact_sheet=args.contact_sheet,
-                              hero=args.hero, ability=None if args.no_ability else args.ability, mods=args.mods,
+                              hero=args.hero, studio=args.studio, mods=args.mods,
+                              ability=None if args.no_ability else args.ability,
                               duration=args.duration, width=args.width, height=args.height,
                               fps=args.fps), default=str))
+
+
+def set_camera(client, distance, lateral, height, fov):
+    client.send_cmd("citadel_camera_overrides_enabled 1")
+    for key, value in (("x_offset", -distance), ("y_offset", lateral),
+                       ("pivot_z_offset", height), ("fov", fov)):
+        client.send_cmd(f"citadel_camera_override_{key} {value}")
 
 
 def record_action(client, args, recording_start):
@@ -351,9 +363,10 @@ def record_action(client, args, recording_start):
         finally:
             client.send_cmd("-forward")
         time.sleep(0.3)
-        client.send_cmd("citadel_camera_overrides_enabled 1")
-        for key, value in (("x_offset", -95), ("y_offset", 0), ("pivot_z_offset", 58), ("fov", 62)):
-            client.send_cmd(f"citadel_camera_override_{key} {value}")
+        if args.studio:
+            set_camera(client, 128, 0, 48, 62)
+        else:
+            set_camera(client, 95, 0, 58, 62)
         client.send_cmd("citadel_camera_inspect_mode 1")
         front = args.yaw + 180
         client.send_cmd(f"setang {args.pitch} {front} 0")
@@ -384,9 +397,26 @@ def record_action(client, args, recording_start):
     return trim_start
 
 
+def stage_capture_assets(args):
+    if not args.studio:
+        stage_capture_tree(args.retail, args.stage, args.mods)
+        return
+    root = Path(os.environ.get("DEADLOCK_CAPTURE_STUDIOS") or args.stage.parent / "studios")
+    materials = root / f"studio_{args.studio}_dir.vpk"
+    room = root / "maps" / f"{args.map}.vpk"
+    for path in (room, materials):
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing studio file {path}. Check DEADLOCK_CAPTURE_STUDIOS.")
+    stage_capture_tree(args.retail, args.stage, [*args.mods, materials])
+    # Source 2 opens map archives by name. Keep them off the retail maps symlink.
+    maps = args.stage / "citadel/capture_mod/maps"
+    maps.mkdir()
+    shutil.copyfile(room, maps / room.name)
+
+
 def capture(args):
     hero = args.hero if args.hero.startswith("hero_") else f"hero_{args.hero}"
-    stage_capture_tree(args.retail, args.stage, args.mods)
+    stage_capture_assets(args)
     args.prefix.mkdir(parents=True, exist_ok=True)
 
     log_path = args.stage.parent / "capture_engine.log"
@@ -472,6 +502,11 @@ def capture(args):
             client.send_cmd("citadel_ability_cooldown_max 1")
             if not args.keep_hud:
                 client.send_cmd("citadel_hud_visible 0")
+                if args.studio:
+                    client.send_cmd("cl_drawhud 0")
+                    client.send_cmd("r_drawpanorama 0")
+            if args.studio and not args.turntable:
+                set_camera(client, 205, -88, 96, 78)
             client.send_cmd(f"setang {args.pitch} {args.yaw} 0")
             if args.spawn_dummy:
                 client.send_cmd("bot_add")
@@ -500,6 +535,9 @@ def capture(args):
                 print("GStreamer output:", gst_out, file=sys.stderr)
             gst_proc = None
 
+            if args.studio:
+                # Camera overrides are archived across launches.
+                client.send_cmd("citadel_camera_overrides_enabled 0")
             client.send_cmd("quit")
             time.sleep(1.0)
         finally:

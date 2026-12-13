@@ -2658,6 +2658,7 @@ printf '1 compiled, 0 failed\n' > "$log"
             retail_game_dir: Some(root.join("retail/game")),
             log_path: Some(root.join("must-not-write.log")),
             skip_stamp_check: Some(false),
+            ..Default::default()
         };
         put(&root.join("source/panorama/test.vxml"), "source");
         put(&root.join("source/dependency.txt"), "dependency");

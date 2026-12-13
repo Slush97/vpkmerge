@@ -564,3 +564,231 @@ fn map_cleanup_uses_lowercase_vpk_output() {
     );
     assert!(!output.exists());
 }
+
+#[test]
+fn csdk13_layout_detection_and_preparation_checks() {
+    let fixture = Fixture::new(true);
+    // Mark the stage as a CSDK 13 package with an older bundled build than retail.
+    put(&fixture.config.root.join("csdkcfg.exe"), "launcher");
+    put(
+        &fixture
+            .config
+            .root
+            .join("game/citadel/readonly_tools_asset_info.binOFF"),
+        "asset-info",
+    );
+    put(
+        &fixture.config.root.join("game/citadel/steam.inf"),
+        "ClientVersion=6836\nSourceRevision=11193655\n",
+    );
+    put(
+        &fixture.config.retail_game_dir.join("citadel/steam.inf"),
+        "ClientVersion=6913\nSourceRevision=11337474\n",
+    );
+
+    // Without enabled readonly_tools_asset_info.bin, CSDK13 is detected but not ready.
+    let unprepared = sdk::inspect(&fixture.config).unwrap();
+    assert_eq!(unprepared.layout, SdkLayout::Csdk13);
+    assert_eq!(unprepared.profile.as_deref(), Some("csdk13"));
+    assert_eq!(unprepared.freshness, Freshness::CommunityUnverified);
+    assert!(!unprepared.ready);
+
+    // Enabling readonly_tools_asset_info.bin makes CSDK13 ready despite build delta.
+    put(
+        &fixture
+            .config
+            .root
+            .join("game/citadel/readonly_tools_asset_info.bin"),
+        "asset-info",
+    );
+    let prepared = sdk::inspect(&fixture.config).unwrap();
+    assert_eq!(prepared.layout, SdkLayout::Csdk13);
+    assert_eq!(prepared.profile.as_deref(), Some("csdk13"));
+    assert_eq!(prepared.freshness, Freshness::CommunityUnverified);
+    assert!(prepared.ready);
+    assert!(prepared
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("6836") && d.message.contains("6913")));
+
+    // A dangling pak symlink marks CSDK13 stale and not ready.
+    symlink(
+        "/no-such-pak",
+        fixture.config.root.join("game/citadel/pak01_999.vpk"),
+    )
+    .unwrap();
+    let dangling = sdk::inspect(&fixture.config).unwrap();
+    assert_eq!(dangling.layout, SdkLayout::Csdk13);
+    assert_eq!(dangling.freshness, Freshness::Stale);
+    assert!(!dangling.ready);
+}
+
+#[test]
+fn sdk_toml_cohorts_and_precedence() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let cfg = home.join(".config/vpkmerge/sdk.toml");
+    put(
+        &cfg,
+        r#"
+# default cohort for local builds
+default = "csdk13"
+retail_game_dir = "/retail/top"
+
+[cohorts.csdk13]
+root = "~/csdk13/Reduced_CSDK_13"
+compat_data_path = "/mnt/storage/proton-csdk13-rc"
+
+[cohorts.native]
+root = "/mnt/storage/csdk-native"
+skip_stamp_check = true
+"#,
+    );
+    let env_map = |key: &str| -> Option<OsString> {
+        match key {
+            "HOME" => Some(home.as_os_str().to_owned()),
+            _ => None,
+        }
+    };
+    let resolved = SdkConfig::default().resolve_with_env(env_map).unwrap();
+    assert_eq!(resolved.root, home.join("csdk13/Reduced_CSDK_13"));
+    assert_eq!(
+        resolved.compat_data_path,
+        Path::new("/mnt/storage/proton-csdk13-rc")
+    );
+    assert_eq!(resolved.retail_game_dir, Path::new("/retail/top/game"));
+    assert!(!resolved.skip_stamp_check);
+
+    // Selecting another cohort overrides default.
+    let native = SdkConfig {
+        cohort: Some("native".into()),
+        ..SdkConfig::default()
+    }
+    .resolve_with_env(env_map)
+    .unwrap();
+    assert_eq!(native.root, Path::new("/mnt/storage/csdk-native"));
+    assert!(native.skip_stamp_check);
+
+    // Env vars beat sdk.toml; explicit flags beat env vars.
+    let env_override = SdkConfig::default()
+        .resolve_with_env(|key| match key {
+            "HOME" => Some(home.as_os_str().to_owned()),
+            "CSDK_ROOT" => Some("/from-env".into()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(env_override.root, Path::new("/from-env"));
+
+    // Unknown cohort fails clearly.
+    let err = SdkConfig {
+        cohort: Some("missing".into()),
+        ..SdkConfig::default()
+    }
+    .resolve_with_env(env_map)
+    .unwrap_err();
+    assert!(err.to_string().contains("unknown SDK cohort 'missing'"));
+}
+
+#[test]
+fn sdk_sync_prepares_links_prunes_dangling_and_preserves_package_files() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let stage = temp.path().join("csdk13");
+    let retail = temp.path().join("retail/game");
+    let proton = temp.path().join("proton");
+    put(&proton, "#!/bin/sh\n");
+    put(&stage.join("csdkcfg.exe"), "launcher");
+    put(&stage.join("game/bin/win64/resourcecompiler.exe"), "rc");
+    put(
+        &stage.join("game/citadel/readonly_tools_asset_info.binOFF"),
+        "asset-info-bytes",
+    );
+    put(
+        &stage.join("game/citadel/steam.inf"),
+        "ClientVersion=6836\nSourceRevision=11193655\n",
+    );
+    put(
+        &stage.join("game/core/shaders_pc_000.vpk"),
+        "bundled-shader",
+    );
+    fs::create_dir_all(stage.join("game/core")).unwrap();
+    symlink("/no-such-chunk", stage.join("game/citadel/pak01_999.vpk")).unwrap();
+    put(&retail.join("citadel/pak01_dir.vpk"), "dir");
+    put(&retail.join("citadel/pak01_000.vpk"), "chunk0");
+    put(&retail.join("citadel/shaders_pc_dir.vpk"), "sdir");
+    put(
+        &retail.join("citadel/steam.inf"),
+        "ClientVersion=6913\nSourceRevision=11337474\n",
+    );
+    put(&retail.join("core/pak01_dir.vpk"), "core-dir");
+    put(&retail.join("core/shaders_pc_000.vpk"), "retail-shader");
+
+    let config = SdkConfig {
+        root: Some(stage.clone()),
+        proton: Some(proton),
+        steam_root: Some(temp.path().join("steam")),
+        compat_data_path: Some(temp.path().join("prefix")),
+        retail_game_dir: Some(retail),
+        ..SdkConfig::default()
+    }
+    .resolve_with_env(|_| None)
+    .unwrap();
+
+    let report = sdk::sync_resolved(&config).unwrap();
+    assert!(report.asset_info_enabled);
+    assert_eq!(report.pruned.len(), 1);
+    assert_eq!(report.linked.len(), 4);
+    assert_eq!(report.preserved, 1);
+    assert!(report.status.ready);
+    assert_eq!(
+        fs::read_to_string(stage.join("game/core/shaders_pc_000.vpk")).unwrap(),
+        "bundled-shader"
+    );
+
+    // Running sync a second time is a no-op.
+    let again = sdk::sync_resolved(&config).unwrap();
+    assert!(!again.asset_info_enabled);
+    assert!(again.linked.is_empty());
+    assert!(again.pruned.is_empty());
+    assert!(again.status.ready);
+}
+
+#[test]
+fn compile_waits_for_exclusive_compat_prefix_lock() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let fixture = Fixture::new(true);
+    fs::create_dir_all(&fixture.config.compat_data_path).unwrap();
+    let lock_path = fixture.config.compat_data_path.join(".vpkmerge-rc.lock");
+    let guard = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    guard.lock().unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let cfg = fixture.config.clone();
+    let req = fixture.request();
+    let handle = std::thread::spawn(move || {
+        let report = sdk::compile_resolved(&cfg, &req).unwrap();
+        done_bg.store(true, Ordering::SeqCst);
+        report
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !done.load(Ordering::SeqCst),
+        "compile should block while prefix lock is held"
+    );
+    drop(guard);
+    let report = handle.join().unwrap();
+    assert!(report.success());
+    assert!(done.load(Ordering::SeqCst));
+}

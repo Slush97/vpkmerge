@@ -304,6 +304,8 @@ def parse_args(argv=None):
     ap.add_argument("--duration", type=float, default=6.0, help="Capture duration in seconds after cast")
     ap.add_argument("--pitch", type=float, default=14.0, help="Camera pitch down in degrees")
     ap.add_argument("--yaw", type=float, default=12.0, help="Camera yaw in degrees")
+    ap.add_argument("--turntable", action="store_true", help="Orbit the hero for six seconds before casting")
+    ap.add_argument("--no-ability", action="store_true", help="Record only the turntable orbit")
     ap.add_argument("--no-confirm", action="store_true", help="Skip +attack confirm click after ability press")
     ap.add_argument("--map", default="new_player_basics")
     ap.add_argument("--keep-hud", action="store_true")
@@ -312,6 +314,8 @@ def parse_args(argv=None):
     for flag in ("stage", "retail", "prefix", "proton", "steam"):
         ap.add_argument("--" + flag, type=Path)
     args = ap.parse_args(argv)
+    if args.no_ability and not args.turntable:
+        ap.error("--no-ability requires --turntable")
     if not math.isfinite(args.duration) or args.duration <= 0:
         ap.error("duration must be finite and positive")
     stage, prefix = capture_paths()
@@ -332,9 +336,52 @@ def main(argv=None):
             contact_sheet(args.out_mp4, args.contact_sheet)
     if args.json:
         print(json.dumps(dict(mp4=args.out_mp4, gif=args.out_gif, contact_sheet=args.contact_sheet,
-                              hero=args.hero, ability=args.ability, mods=args.mods,
+                              hero=args.hero, ability=None if args.no_ability else args.ability, mods=args.mods,
                               duration=args.duration, width=args.width, height=args.height,
                               fps=args.fps), default=str))
+
+
+def record_action(client, args, recording_start):
+    client.send_cmd(f"setang {args.pitch} {args.yaw} 0")
+    trim_start = 0.5
+    if args.turntable:
+        client.send_cmd("+forward")
+        try:
+            time.sleep(0.65)
+        finally:
+            client.send_cmd("-forward")
+        time.sleep(0.3)
+        client.send_cmd("citadel_camera_overrides_enabled 1")
+        for key, value in (("x_offset", -95), ("y_offset", 0), ("pivot_z_offset", 58), ("fov", 62)):
+            client.send_cmd(f"citadel_camera_override_{key} {value}")
+        client.send_cmd("citadel_camera_inspect_mode 1")
+        front = args.yaw + 180
+        client.send_cmd(f"setang {args.pitch} {front} 0")
+        time.sleep(0.5)
+        # Keep a short front-view lead-in. Use absolute deadlines to avoid drift.
+        start = time.monotonic()
+        trim_start = max(0, start - recording_start - 0.25)
+        degrees = 360 if args.no_ability else 405
+        for step in range(1, degrees + 1):
+            time.sleep(max(0, start + step / 60 - time.monotonic()))
+            client.send_cmd(f"setang {args.pitch} {front + step} 0")
+        if args.no_ability:
+            time.sleep(0.3)
+            return trim_start
+        client.send_cmd("citadel_camera_inspect_mode 2")
+        time.sleep(0.3)
+
+    print(f"[capture] Casting ability {args.ability} and recording {args.duration:.1f}s...", flush=True)
+    client.send_cmd(f"+in_ability{args.ability}")
+    time.sleep(0.18)
+    client.send_cmd(f"-in_ability{args.ability}")
+    if not args.no_confirm:
+        time.sleep(0.22)
+        client.send_cmd("+attack")
+        time.sleep(0.15)
+        client.send_cmd("-attack")
+    time.sleep(args.duration)
+    return trim_start
 
 
 def capture(args):
@@ -438,22 +485,13 @@ def capture(args):
             # 3. Start GStreamer NVENC PipeWire recording (unpauses gamescope swapchain!)
             print(f"[capture] Starting PipeWire NVENC recording (node {node_id})...", flush=True)
             gst_proc = start_pipewire_recorder(node_id, raw_mp4)
+            recording_start = time.monotonic()
             time.sleep(1.5)
             if gst_proc.poll() is not None:
                 raise RuntimeError(f"GStreamer exited early: {gst_proc.stdout.read()}")
 
-            # 4. Cast ability!
-            print(f"[capture] Casting ability {args.ability} and recording {args.duration:.1f}s...", flush=True)
-            client.send_cmd(f"setang {args.pitch} {args.yaw} 0")
-            client.send_cmd(f"+in_ability{args.ability}")
-            time.sleep(0.18)
-            client.send_cmd(f"-in_ability{args.ability}")
-            if not args.no_confirm:
-                time.sleep(0.22)
-                client.send_cmd("+attack")
-                time.sleep(0.15)
-                client.send_cmd("-attack")
-            time.sleep(args.duration)
+            # 4. Trim the walk and camera setup from turntable clips.
+            trim_start = record_action(client, args, recording_start)
 
             # 5. Cleanly finalize MP4 via SIGINT (GStreamer -e sends EOS)
             gst_proc.send_signal(signal.SIGINT)
@@ -491,7 +529,7 @@ def capture(args):
         raise RuntimeError(f"PipeWire capture produced empty/missing {raw_mp4}")
 
     print(f"[capture] Raw NVENC capture: {raw_mp4.stat().st_size} bytes; finalizing MP4 & GIF...", flush=True)
-    finalize_outputs(raw_mp4, args.out_mp4, args.out_gif, args.gif_width, args.gif_fps, trim_start=0.5)
+    finalize_outputs(raw_mp4, args.out_mp4, args.out_gif, args.gif_width, args.gif_fps, trim_start=trim_start)
     print(f"[capture] Wrote MP4: {args.out_mp4} ({args.out_mp4.stat().st_size} bytes)")
     if args.out_gif:
         print(f"[capture] Wrote GIF: {args.out_gif} ({args.out_gif.stat().st_size} bytes)")

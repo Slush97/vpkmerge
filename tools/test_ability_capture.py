@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import ability_capture as capture
 
@@ -89,6 +89,35 @@ class CaptureTests(unittest.TestCase):
                         str(mp4)], check=True)
         capture.contact_sheet(mp4, png)
         self.assertEqual(struct.unpack(">II", png.read_bytes()[16:24]), (1452, 549))
+
+    def test_turntable(self):
+        for orbit_only in (False, True):
+            with self.subTest(orbit_only=orbit_only):
+                argv = ["--hero", "chrono", "--out-mp4", "skin.mp4", "--turntable",
+                        "--ability", "3", "--yaw", "20"]
+                args = capture.parse_args(argv + (["--no-ability"] if orbit_only else []))
+                client = Mock()
+                with patch.object(capture.time, "sleep"), patch.object(capture.time, "monotonic", return_value=3):
+                    self.assertEqual(capture.record_action(client, args, 0), 2.75)
+                cmds = [call.args[0] for call in client.send_cmd.call_args_list]
+                self.assertEqual(cmds[1:9], [
+                    "+forward", "-forward", "citadel_camera_overrides_enabled 1",
+                    "citadel_camera_override_x_offset -95", "citadel_camera_override_y_offset 0",
+                    "citadel_camera_override_pivot_z_offset 58", "citadel_camera_override_fov 62",
+                    "citadel_camera_inspect_mode 1",
+                ])
+                end = 560 if orbit_only else 605
+                self.assertEqual(cmds[9:], [f"setang 14.0 {yaw}.0 0" for yaw in range(200, end + 1)]
+                                 + ([] if orbit_only else ["citadel_camera_inspect_mode 2",
+                                    "+in_ability3", "-in_ability3", "+attack", "-attack"]))
+
+    def test_standard_cast_does_not_orbit(self):
+        args = capture.parse_args(["--hero", "chrono", "--out-mp4", "cast.mp4", "--no-confirm"])
+        client = Mock()
+        with patch.object(capture.time, "sleep"):
+            self.assertEqual(capture.record_action(client, args, 0), 0.5)
+        self.assertEqual([call.args[0] for call in client.send_cmd.call_args_list],
+                         ["setang 14.0 12.0 0", "+in_ability1", "-in_ability1"])
 
     def test_cli_and_json(self):
         stdout, stderr = io.StringIO(), io.StringIO()

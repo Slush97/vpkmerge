@@ -372,6 +372,7 @@ assert "--json" in args
 mp4, gif = value("--out-mp4"), value("--out-gif")
 sheet = value("--contact-sheet") if "--contact-sheet" in args else None
 mods = [args[i+1] for i, arg in enumerate(args) if arg == "--mod"]
+assert ("--turntable" in args) == bool(mods)
 if mods:
     assert value("--pitch") == "-7" and value("--yaw") == "20"
     assert "--spawn-dummy" in args and sheet is None
@@ -411,7 +412,7 @@ print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"
         "capture_ability",
         &json!({
             "hero":"haze","name":"second","mods":mods,"ability":3,"duration":4.5,
-            "pitch":-7,"yaw":20,"spawnDummy":true,"contactSheet":false
+            "pitch":-7,"yaw":20,"spawnDummy":true,"contactSheet":false,"turntable":true
         }),
     );
     let result = &second["structuredContent"];

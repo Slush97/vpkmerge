@@ -71,9 +71,20 @@ if [[ $mode != stale ]]; then
     while IFS= read -r source; do
         source=${source%$'\r'}; source=${source#Z:}; source=${source//\\//}
         out=${source/\/content\//\/game\/}
-        out=${out%/*}/${out##*/}_c
+        name=${out##*/}
+        out=${out%/*}/${name,,}
+        case "$out" in
+            *.wav|*.mp3) out=${out%.*}.vsnd;;
+            *.css) out=${out%.*}.vcss;;
+            *.xml) out=${out%.*}.vxml;;
+        esac
+        out=${out}_c
         mkdir -p "${out%/*}"
         printf 'new compiled output\n' > "$out"
+        if [[ $mode == dependencies ]]; then
+            printf 'texture' > "${out%/*}/extra.vtex_c"
+            printf 'noise' > "${out%/*}/compiler.log"
+        fi
     done < "$list"
 fi
 if [[ $mode == mixed ]]; then
@@ -831,6 +842,16 @@ fn csdk13_rejects_unnamed_cloth_proxy_mesh_file_before_launch() {
     assert!(err.to_string().contains("ClothProxyMeshFile"));
     assert!(!fixture.temp.path().join("fake proton.args").exists());
 
+    let request = fixture.build_request();
+    put(
+        &request.source_dir.join("models/bad.vmdl"),
+        r#"{ _class = "ClothProxyMeshFile" filename = "models/proxy.dmx" }"#,
+    );
+    let err = sdk::build_resolved(&fixture.config, &request).unwrap_err();
+    assert!(err.to_string().contains("ClothProxyMeshFile"));
+    fixture.assert_removed("oneshot");
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
+
     let named = fixture
         .config
         .root
@@ -849,4 +870,250 @@ fn csdk13_rejects_unnamed_cloth_proxy_mesh_file_before_launch() {
     )
     .unwrap();
     assert!(ok.success());
+}
+
+impl Fixture {
+    fn build_request(&self) -> sdk::BuildRequest {
+        let source_dir = self.temp.path().join("source tree");
+        for file in [
+            "hat.vmdl",
+            "hat.vmat",
+            "hat.obj",
+            "hat.png",
+            "hat.tga",
+            "hat.WAV",
+            "music.Mp3",
+            "panel.CSS",
+            "panel.Xml",
+            "old.vtex_c",
+        ] {
+            put(&source_dir.join("models").join(file), file);
+        }
+        sdk::BuildRequest {
+            source_dir,
+            out: self.temp.path().join("dist/mod_dir.vpk"),
+            addon: Some("oneshot".into()),
+            ..Default::default()
+        }
+    }
+
+    fn assert_removed(&self, name: &str) {
+        for side in ["content", "game"] {
+            assert!(!self
+                .config
+                .root
+                .join(side)
+                .join("citadel_addons")
+                .join(name)
+                .exists());
+        }
+    }
+}
+
+#[test]
+fn build_discovers_sources_and_packs_only_fresh_compiled_files() {
+    let fixture = Fixture::new(false);
+    fixture.mode("dependencies");
+    let mut request = fixture.build_request();
+    request.addon = None;
+    let report = sdk::build_resolved(&fixture.config, &request).unwrap();
+    assert!(report.addon_name.starts_with("build_"));
+    assert!(!report.addon_kept);
+    fixture.assert_removed(&report.addon_name);
+    assert_eq!(report.vpk, request.out);
+    assert_eq!(report.compile_report.compiled_paths.len(), 6);
+    assert_eq!(report.compiled_count, 7);
+    assert_eq!(
+        report.packed_files,
+        [
+            "models/extra.vtex_c",
+            "models/hat.vmat_c",
+            "models/hat.vmdl_c",
+            "models/hat.vsnd_c",
+            "models/music.vsnd_c",
+            "models/panel.vcss_c",
+            "models/panel.vxml_c"
+        ]
+    );
+    let mut files = vpkmerge_core::inspect(&report.vpk).unwrap().file_paths;
+    files.sort();
+    assert_eq!(files, report.packed_files);
+    assert_eq!(
+        vpkmerge_core::read_vpk_entry(&report.vpk, "models/extra.vtex_c").unwrap(),
+        b"texture"
+    );
+}
+
+#[test]
+fn build_explicit_selection_stages_all_dependencies_and_keeps_addon() {
+    let fixture = Fixture::new(false);
+    let mut request = fixture.build_request();
+    request.sources = vec!["models/hat.vmdl".into()];
+    request.keep_addon = true;
+    request.out.set_file_name("mod.vpk");
+    let report = sdk::build_resolved(&fixture.config, &request).unwrap();
+    assert!(report.addon_kept);
+    assert_eq!(report.packed_files, ["models/hat.vmdl_c"]);
+    assert_eq!(vpkmerge_core::inspect(&request.out).unwrap().file_count, 1);
+    let content = fixture
+        .config
+        .root
+        .join("content/citadel_addons/oneshot/models");
+    assert_eq!(
+        fs::read_to_string(content.join("hat.obj")).unwrap(),
+        "hat.obj"
+    );
+    assert!(content.join("hat.vmat").is_file());
+    assert!(fixture
+        .config
+        .root
+        .join("game/citadel_addons/oneshot/models/hat.vmdl_c")
+        .is_file());
+    request.keep_addon = false;
+    assert!(sdk::build_resolved(&fixture.config, &request).is_err());
+    assert!(content.join("hat.obj").is_file());
+}
+
+#[test]
+fn build_cleans_up_after_compiler_and_pack_failures() {
+    let fixture = Fixture::new(false);
+    let request = fixture.build_request();
+    for mode in ["mixed", "nonzero", "missing", "stale"] {
+        fixture.mode(mode);
+        let err = sdk::build_resolved(&fixture.config, &request).unwrap_err();
+        assert!(err.to_string().contains("resourcecompiler failed"));
+        fixture.assert_removed("oneshot");
+        assert!(!request.out.exists());
+    }
+    fixture.mode("success");
+    fs::create_dir_all(&request.out).unwrap();
+    let err = sdk::build_resolved(&fixture.config, &request).unwrap_err();
+    assert!(err.to_string().contains("saving"));
+    fixture.assert_removed("oneshot");
+}
+
+#[test]
+fn build_rejects_unsafe_inputs_and_preserves_existing_game_addon() {
+    let fixture = Fixture::new(false);
+    let mut request = fixture.build_request();
+    for path in [
+        fixture.source.clone(),
+        "../source tree/models/hat.vmdl".into(),
+        "missing.vmdl".into(),
+    ] {
+        request.sources = vec![path];
+        assert!(sdk::build_resolved(&fixture.config, &request).is_err());
+    }
+    request.sources.clear();
+    let original = request.source_dir.clone();
+    for dir in [
+        fixture.config.retail_game_dir.join("citadel"),
+        fixture.source.clone(),
+        fixture.temp.path().join("missing"),
+    ] {
+        request.source_dir = dir;
+        assert!(sdk::build_resolved(&fixture.config, &request).is_err());
+    }
+    request.source_dir = original;
+    request.addon = Some("../escape".into());
+    assert!(sdk::build_resolved(&fixture.config, &request).is_err());
+    request.addon = Some("oneshot".into());
+    let link = request.source_dir.join("link");
+    symlink(&fixture.config.retail_game_dir, &link).unwrap();
+    assert!(sdk::build_resolved(&fixture.config, &request).is_err());
+    fixture.assert_removed("oneshot");
+    fs::remove_file(link).unwrap();
+    let existing = fixture
+        .config
+        .root
+        .join("game/citadel_addons/oneshot/old.vmdl_c");
+    put(&existing, "original");
+    assert!(sdk::build_resolved(&fixture.config, &request).is_err());
+    assert_eq!(fs::read_to_string(existing).unwrap(), "original");
+    assert!(!fixture
+        .config
+        .root
+        .join("content/citadel_addons/oneshot")
+        .exists());
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
+}
+
+#[test]
+fn failed_build_can_keep_addon_for_diagnosis() {
+    let fixture = Fixture::new(false);
+    fixture.mode("mixed");
+    let mut request = fixture.build_request();
+    request.keep_addon = true;
+    assert!(sdk::build_resolved(&fixture.config, &request).is_err());
+    for side in ["content", "game"] {
+        assert!(fixture
+            .config
+            .root
+            .join(side)
+            .join("citadel_addons/oneshot/models")
+            .is_dir());
+    }
+    assert!(!request.out.exists());
+}
+
+#[test]
+fn aliases_collide_before_launch() {
+    let fixture = Fixture::new(false);
+    for (left, right) in [
+        ("css", "vcss"),
+        ("xml", "vxml"),
+        ("wav", "vsnd"),
+        ("mp3", "wav"),
+    ] {
+        let mut request = fixture.request();
+        request.sources = [left, right]
+            .map(|ext| fixture.source.with_extension(ext))
+            .to_vec();
+        for path in &request.sources {
+            put(path, "source");
+        }
+        let err = sdk::compile_resolved(&fixture.config, &request).unwrap_err();
+        assert!(err.to_string().contains("conflicting compiled output"));
+    }
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
+}
+
+#[test]
+fn alias_requires_fresh_output_and_clean_removes_it() {
+    let fixture = Fixture::new(false);
+    fixture.mode("stale");
+    let mut request = fixture.request();
+    request.sources[0].set_extension("XML");
+    put(&request.sources[0], "layout");
+    let output = fixture
+        .config
+        .root
+        .join("game/citadel_addons/demo/panorama/layout/my file.vxml_c");
+    put(&output, "stale");
+    for clean in [false, true] {
+        request.clean = clean;
+        let report = sdk::compile_resolved(&fixture.config, &request).unwrap();
+        assert!(!report.success() && report.compiled_paths.is_empty());
+        assert_eq!(output.exists(), !clean);
+    }
+}
+
+#[test]
+fn direct_panorama_images_suggest_manifest_before_launch() {
+    let fixture = Fixture::new(false);
+    for ext in ["PNG", "psd", "tga", "jpg"] {
+        let mut request = fixture.request();
+        request.sources[0] = fixture.config.root.join(format!(
+            "content/citadel_addons/demo/Panorama/images/icons/hero.{ext}"
+        ));
+        put(&request.sources[0], "image");
+        let message = sdk::compile_resolved(&fixture.config, &request)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("panorama_image_list")
+                && message.contains("panorama/image_compiler.vdata")
+        );
+    }
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
 }

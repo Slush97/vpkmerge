@@ -57,6 +57,23 @@ systems to find the model renderer and its initializers before tuning.
 - **Blown highlights.** Try `g_flSelfIllumScale1` around 1.4–1.6. Judge
   bloom with the additive dome active at full brightness.
 
+## CSDK 13 compile checks
+
+The smoke tests checked generated files. Verify rendering and playback in-game.
+
+- In ModelDoc36, put remaps in a `DefaultMaterialGroup` inside
+  `MaterialGroupList`. The compiler fails to allocate `MaterialRemapList`.
+- Use `m_textureOutputChannelArray` in `.vtex`. The shorter
+  `m_outputChannelArray` caused a reflectivity error.
+- Stage `sounds/encoding.txt` alongside audio. Compile `.wav` or `.mp3`
+  directly to `.vsnd_c` and reference the logical `.vsnd` path in `.vsndevts`.
+- Panorama `.css` and `.vcss` both produce `.vcss_c`. Likewise `.xml` and
+  `.vxml` produce `.vxml_c`. Choose one source per output.
+- List images in a `panorama_image_list` manifest at
+  `panorama/image_compiler.vdata` and compile that manifest. A standalone
+  PNG has no compiler. The manifest also emits textures such as
+  `panorama/images/listed_png.vtex_c`.
+
 ## Verify headlessly
 
 With gamescope, PipeWire, GStreamer NVENC, Proton Experimental and FFmpeg
@@ -78,3 +95,11 @@ Repeat `--mod` to mount dependencies. For targeted abilities try
 Capture runs sharing a stage queue on `.capture.lock`. Compare against a
 vanilla run with the same camera angles. Check the six frames for landing,
 peak opacity and fade, then watch the MP4 for transient flips or flicker.
+
+### Hero skin turntable
+
+Call `capture_ability` with `{"hero":"chrono","name":"skin-v1","turntable":true}`
+or run `deadlock-capture-ability --turntable --hero chrono --out-mp4 skin.mp4`.
+After a short walk, `citadel_camera_inspect_mode 1` sweeps 360° from the
+front. Mode 2 locks a front three-quarter view for the selected ability.
+Add `--no-ability` on the CLI for the orbit alone.

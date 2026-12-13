@@ -806,6 +806,15 @@ fn file_stat(path: &Path) -> Option<(u64, SystemTime)> {
     Some((metadata.len(), metadata.modified().ok()?))
 }
 
+fn resource_extension(ext: &str) -> &str {
+    match ext {
+        "wav" | "mp3" => "vsnd",
+        "css" => "vcss",
+        "xml" => "vxml",
+        _ => ext,
+    }
+}
+
 fn expected_output(config: &ResolvedSdkConfig, addon: &str, source: &Path) -> Result<PathBuf> {
     let content = config.root.join("content/citadel_addons").join(addon);
     let relative = source
@@ -815,9 +824,16 @@ fn expected_output(config: &ResolvedSdkConfig, addon: &str, source: &Path) -> Re
         .to_str()
         .context("source path must be UTF-8")?
         .to_lowercase();
-    let relative = relative
-        .strip_suffix(".vmap")
-        .map_or_else(|| format!("{relative}_c"), |stem| format!("{stem}.vpk"));
+    let relative = match relative.rsplit_once('.') {
+        Some((stem, "vmap")) => format!("{stem}.vpk"),
+        Some((_, "png" | "psd" | "tga" | "jpg" | "jpeg"))
+            if relative.starts_with("panorama/images/") =>
+        {
+            bail!("Cannot compile {relative} directly. List it in a panorama_image_list manifest and compile panorama/image_compiler.vdata instead")
+        }
+        Some((stem, ext)) => format!("{stem}.{}_c", resource_extension(ext)),
+        None => format!("{relative}_c"),
+    };
     Ok(config
         .root
         .join("game/citadel_addons")
@@ -876,20 +892,24 @@ struct PreparedCompile {
     outputs: Vec<PathBuf>,
 }
 
-fn prepare_compile(
-    config: &ResolvedSdkConfig,
-    request: &CompileRequest,
-) -> Result<PreparedCompile> {
+fn validate_addon(addon: &str) -> Result<()> {
     ensure!(
-        !request.addon.is_empty()
-            && request.addon != "."
-            && request.addon != ".."
-            && request
-                .addon
+        !addon.is_empty()
+            && addon != "."
+            && addon != ".."
+            && addon
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')),
         "addon must contain only ASCII letters, digits, underscores, hyphens or dots, and cannot be . or .."
     );
+    Ok(())
+}
+
+fn prepare_compile(
+    config: &ResolvedSdkConfig,
+    request: &CompileRequest,
+) -> Result<PreparedCompile> {
+    validate_addon(&request.addon)?;
     ensure!(
         !request.sources.is_empty(),
         "at least one source is required"
@@ -1414,4 +1434,249 @@ pub fn parse_summary(text: &str) -> Option<CompileSummary> {
         }
     }
     result
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildRequest {
+    pub source_dir: PathBuf,
+    /// Relative entry points. An empty list discovers known resource sources.
+    pub sources: Vec<PathBuf>,
+    pub out: PathBuf,
+    pub addon: Option<String>,
+    pub keep_addon: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildReport {
+    pub vpk: PathBuf,
+    /// Includes compiled dependencies generated alongside the requested sources.
+    pub compiled_count: usize,
+    pub packed_files: Vec<String>,
+    pub compile_report: CompileReport,
+    pub addon_kept: bool,
+    pub addon_name: String,
+}
+
+fn is_resource_source(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+            .map(resource_extension),
+        Some(
+            "vmdl"
+                | "vmat"
+                | "vtex"
+                | "vpcf"
+                | "vsnd"
+                | "vsndevts"
+                | "vmix"
+                | "vxml"
+                | "vcss"
+                | "vjs"
+                | "vts"
+                | "vsvg"
+                | "vdata"
+                | "vpost"
+                | "vfx"
+                | "vanim"
+                | "vanmgrph"
+                | "vagrp"
+                | "vphys"
+                | "vmesh"
+                | "vcompmat"
+                | "vsmart"
+        )
+    )
+}
+
+// Never follow links out of the source tree or into stale compiler outputs.
+fn visit_files(dir: &Path, visit: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            visit_files(&path, visit)?;
+        } else {
+            ensure!(kind.is_file(), "not a regular file: {}", path.display());
+            visit(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn fresh_addon(parent: &Path, name: &str, keep: bool) -> Result<tempfile::TempDir> {
+    fs::create_dir_all(parent)?;
+    // Exact name, exclusive creation. Only a newly created directory gets a guard.
+    tempfile::Builder::new()
+        .prefix(name)
+        .rand_bytes(0)
+        .disable_cleanup(keep)
+        .tempdir_in(parent)
+        .with_context(|| format!("create fresh addon {}", parent.join(name).display()))
+}
+
+fn validate_build_paths(
+    config: &ResolvedSdkConfig,
+    request: &BuildRequest,
+    addon_name: &str,
+) -> Result<PathBuf> {
+    validate_addon(addon_name)?;
+    let source = fs::canonicalize(&request.source_dir)
+        .with_context(|| format!("resolve source directory {}", request.source_dir.display()))?;
+    ensure!(source.is_dir(), "source must be a directory");
+    let retail = resolved_destination(&config.retail_game_dir)?;
+    ensure!(
+        !source.starts_with(&retail) && !retail.starts_with(&source),
+        "source tree overlaps retail game directory"
+    );
+    for path in &request.sources {
+        ensure!(
+            path.components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                && !path.to_string_lossy().contains(['\\', ':'])
+                && source.join(path).is_file(),
+            "expected a relative source file: {}",
+            path.display()
+        );
+    }
+    let root = fs::canonicalize(&config.root)?;
+    ensure!(
+        request
+            .out
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("vpk")),
+        "output must be a .vpk path"
+    );
+    let out = resolved_destination(&std::env::current_dir()?.join(&request.out))?;
+    ensure!(
+        !out.starts_with(&retail),
+        "cannot pack into the retail game directory"
+    );
+    let game_name = addon_name.to_ascii_lowercase();
+    for (subdir, name) in [
+        ("content/citadel_addons", addon_name),
+        ("game/citadel_addons", game_name.as_str()),
+    ] {
+        let dir = root.join(subdir).join(name);
+        ensure!(
+            resolved_destination(&dir)? == dir
+                && !dir.starts_with(&retail)
+                && !dir.starts_with(&source)
+                && !out.starts_with(&dir),
+            "unsafe addon destination: {}",
+            dir.display()
+        );
+    }
+    if let Some(log) = &config.log_path {
+        let log = resolved_destination(log)?;
+        ensure!(
+            !log.starts_with(&source)
+                && log != out
+                && !log.starts_with(root.join("game/citadel_addons").join(&game_name)),
+            "RC log conflicts with build inputs or outputs"
+        );
+    }
+    Ok(source)
+}
+
+/// Compile a source tree in a fresh SDK addon and pack all generated `*_c` files.
+/// The report retains compiler paths for diagnostics even when the addon is removed.
+pub fn build_source_tree(config: &SdkConfig, request: &BuildRequest) -> Result<BuildReport> {
+    build_resolved(&config.resolve()?, request)
+}
+
+pub fn build_resolved(config: &ResolvedSdkConfig, request: &BuildRequest) -> Result<BuildReport> {
+    let addon_name = request.addon.clone().unwrap_or_else(|| {
+        format!(
+            "build_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    });
+    let source = validate_build_paths(config, request, &addon_name)?;
+    let content = fresh_addon(
+        &config.root.join("content/citadel_addons"),
+        &addon_name,
+        request.keep_addon,
+    )?;
+    let game = fresh_addon(
+        &config.root.join("game/citadel_addons"),
+        &addon_name.to_ascii_lowercase(),
+        request.keep_addon,
+    )?;
+    let mut sources = request
+        .sources
+        .iter()
+        .map(|p| content.path().join(p))
+        .collect::<Vec<_>>();
+    visit_files(&source, &mut |path| {
+        let dest = content.path().join(path.strip_prefix(&source)?);
+        fs::create_dir_all(dest.parent().context("source parent")?)?;
+        fs::copy(path, &dest).with_context(|| format!("stage {}", path.display()))?;
+        if request.sources.is_empty() && is_resource_source(path) {
+            sources.push(dest);
+        }
+        Ok(())
+    })?;
+    if request.sources.is_empty() {
+        sources.sort();
+    }
+    ensure!(!sources.is_empty(), "no compilable sources found");
+    let compile_report = compile_resolved(
+        config,
+        &CompileRequest {
+            addon: addon_name.clone(),
+            sources,
+            ..CompileRequest::default()
+        },
+    )?;
+    ensure!(
+        compile_report.success(),
+        "resourcecompiler failed (exit {}, log: {})",
+        compile_report.exit_code,
+        compile_report.log_path.display()
+    );
+    let packed_files = pack_compiled_assets(game.path(), &request.out)?;
+    Ok(BuildReport {
+        vpk: request.out.clone(),
+        compiled_count: packed_files.len(),
+        packed_files,
+        compile_report,
+        addon_kept: request.keep_addon,
+        addon_name,
+    })
+}
+
+fn pack_compiled_assets(game: &Path, out: &Path) -> Result<Vec<String>> {
+    let mut packed_files = Vec::new();
+    visit_files(game, &mut |path| {
+        let relative = path
+            .strip_prefix(game)?
+            .to_str()
+            .context("compiled path must be UTF-8")?;
+        if relative.ends_with("_c") {
+            packed_files.push(relative.to_owned());
+        }
+        Ok(())
+    })?;
+    ensure!(!packed_files.is_empty(), "no compiled assets to pack");
+    packed_files.sort();
+    let data = packed_files
+        .iter()
+        .map(|p| fs::read(game.join(p)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let files = packed_files
+        .iter()
+        .zip(&data)
+        .map(|(p, bytes)| (p.as_str(), bytes.as_slice()))
+        .collect::<Vec<_>>();
+    crate::pack(&files, out)?;
+    Ok(packed_files)
 }

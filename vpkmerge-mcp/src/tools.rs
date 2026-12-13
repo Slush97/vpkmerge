@@ -2374,6 +2374,8 @@ pub struct CaptureAbilityParams {
     /// Try placing a bot at the crosshair before casting, default false.
     #[serde(alias = "spawn_dummy")]
     pub spawn_dummy: Option<bool>,
+    /// Orbit the hero once before casting from a front three-quarter view, default false.
+    pub turntable: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -2479,6 +2481,9 @@ impl Engine {
         }
         if p.spawn_dummy.unwrap_or(false) {
             cmd.arg("--spawn-dummy");
+        }
+        if p.turntable.unwrap_or(false) {
+            cmd.arg("--turntable");
         }
         std::fs::create_dir_all(staging)?;
         std::fs::create_dir(&run)
@@ -2774,6 +2779,18 @@ fn slug(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_turntable_is_opt_in() {
+        for value in [None, Some(false), Some(true)] {
+            let mut input = serde_json::json!({"hero":"chrono", "name":"skin"});
+            if let Some(enabled) = value {
+                input["turntable"] = enabled.into();
+            }
+            let params: CaptureAbilityParams = serde_json::from_value(input).unwrap();
+            assert_eq!(params.turntable, value);
+        }
+    }
 
     #[test]
     fn slug_is_filename_safe() {

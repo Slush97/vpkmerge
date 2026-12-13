@@ -2227,6 +2227,7 @@ fn run_sdk_build(args: &SdkBuildCmd) -> Result<i32> {
             sources: args.source.clone(),
             addon: args.addon.clone(),
             keep_addon: args.keep_addon,
+            report_path: None,
         },
     )?;
     if args.options.json {
@@ -2313,6 +2314,7 @@ fn run_sdk(args: &SdkCmd) -> Result<()> {
                         sources,
                         extra_args: args.extra_arg.clone(),
                         clean: args.clean || std::env::var("RC_CLEAN").is_ok_and(|v| v == "1"),
+                        timeout_secs: None,
                     },
                 )?;
                 if args.options.json {

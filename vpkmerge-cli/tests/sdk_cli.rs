@@ -18,6 +18,7 @@ fn command(home: &Path) -> Command {
         "STEAM_COMPAT_DATA_PATH",
         "RC_LOG",
         "RC_CLEAN",
+        "RC_TIMEOUT_SECS",
         "CSDK_SKIP_STAMP_CHECK",
         "DEADLOCK_GAME_DIR",
     ] {
@@ -354,5 +355,21 @@ printf '%d compiled, %d failed\n' "$count" "$FAILED" > "$log"
         assert!(!addons.join("auto_dir").exists());
         assert!(!addons.join("failed").exists());
         assert!(addons.join("selected").is_dir());
+    }
+}
+
+#[test]
+fn invalid_timeout_environment_is_rejected_before_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    for value in ["0", "-1", "abc"] {
+        let output = command(temp.path())
+            .args(["sdk", "rc", "demo", "--json", "--csdk-root"])
+            .arg(temp.path().join("sdk"))
+            .env("RC_TIMEOUT_SECS", value)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = json(&output);
+        assert!(error.to_string().contains("RC_TIMEOUT_SECS"), "{error}");
     }
 }

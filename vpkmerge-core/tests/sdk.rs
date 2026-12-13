@@ -63,6 +63,7 @@ while (($#)); do
     esac
 done
 mode=$(<"$0.mode")
+if [[ $mode == sleep ]]; then sleep 15; exit 0; fi
 printf 'launcher stdout must not leak into JSON\n'
 printf 'launcher stderr\n' >&2
 [[ $mode != missing ]] || exit 0
@@ -1102,7 +1103,7 @@ fn aliases_and_direct_panorama_images_fail_before_launch() {
             .to_string()
             .contains("conflicting compiled output paths"));
     }
-    for ext in ["PNG", "psd", "tga", "jpg"] {
+    for ext in ["PNG", "psd", "tga", "jpg", "JPEG"] {
         let image = content.join(format!("Panorama/Images/icons/foo.{ext}"));
         put(&image, "image");
         request.sources = vec![image];
@@ -1111,6 +1112,126 @@ fn aliases_and_direct_panorama_images_fail_before_launch() {
             .to_string();
         assert!(err.contains("panorama_image_list"));
         assert!(err.contains("panorama/image_compiler.vdata"));
+    }
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
+}
+
+#[test]
+fn timeout_kills_sleeping_launcher_and_releases_prefix_lock() {
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new(false);
+    fixture.mode("sleep");
+    let mut request = fixture.request();
+    request.timeout_secs = Some(0);
+    assert!(sdk::compile_resolved(&fixture.config, &request)
+        .unwrap_err()
+        .to_string()
+        .contains("positive"));
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
+    request.timeout_secs = Some(1);
+    let start = Instant::now();
+    let err = sdk::compile_resolved(&fixture.config, &request).unwrap_err();
+    assert!(err.to_string().contains("timed out after 1"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let lock = fs::File::open(fixture.config.compat_data_path.join(".vpkmerge-rc.lock")).unwrap();
+    lock.try_lock().unwrap();
+}
+
+#[test]
+fn only_default_logs_and_filelists_are_pruned() {
+    for custom in [false, true] {
+        let mut fixture = Fixture::new(false);
+        let dir = fixture.config.root.join("game/citadel/logs");
+        if custom {
+            fixture.config.log_path = Some(dir.join("rc_custom.log"));
+        }
+        for i in 0..45 {
+            for name in [format!("rc_{i}.log"), format!("rc_sources_{i}.txt")] {
+                let path = dir.join(name);
+                put(&path, "old");
+                fs::File::open(path)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(i))
+                    .unwrap();
+            }
+        }
+        put(&dir.join("console.log"), "keep");
+        let report = sdk::compile_resolved(&fixture.config, &fixture.request()).unwrap();
+        assert!(report.filelist_path.is_file() && report.log_path.is_file());
+        assert!(dir.join("console.log").is_file());
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            if custom { 93 } else { 81 }
+        );
+        for i in 0..45 {
+            assert_eq!(dir.join(format!("rc_{i}.log")).exists(), custom || i >= 6);
+            assert_eq!(
+                dir.join(format!("rc_sources_{i}.txt")).exists(),
+                custom || i >= 6
+            );
+        }
+    }
+}
+
+#[test]
+fn build_rejects_selected_and_discovered_maps_before_staging() {
+    let fixture = Fixture::new(false);
+    let mut request = fixture.build_request();
+    let map = PathBuf::from("maps/demo.VMAP");
+    put(&request.source_dir.join(&map), "map");
+    request.keep_addon = true;
+    for sources in [vec![map], vec![]] {
+        request.sources = sources;
+        let err = sdk::build_resolved(&fixture.config, &request)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("standalone map .vpk") && err.contains("vpkmerge sdk rc"));
+        fixture.assert_removed("oneshot");
+    }
+}
+
+#[test]
+fn build_retains_compile_report_on_success_and_failure() {
+    let fixture = Fixture::new(false);
+    let mut request = fixture.build_request();
+    let path = fixture.temp.path().join("reports/report.json");
+    request.report_path = Some(path.clone());
+    for mode in ["success", "mixed"] {
+        fixture.mode(mode);
+        let result = sdk::build_resolved(&fixture.config, &request);
+        assert_eq!(result.is_ok(), mode == "success");
+        let report: sdk::CompileReport = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(report.success(), mode == "success");
+        assert!(report.filelist_path.is_file());
+        fixture.assert_removed("oneshot");
+    }
+}
+
+#[test]
+fn report_cannot_overwrite_build_paths() {
+    let fixture = Fixture::new(false);
+    let mut request = fixture.build_request();
+    let alias = fixture.temp.path().join("alias");
+    symlink(&request.source_dir, &alias).unwrap();
+    for path in [
+        alias.join("models/hat.vmdl"),
+        request.source_dir.join("report.json"),
+        fixture.config.retail_game_dir.join("report.json"),
+        fixture
+            .config
+            .root
+            .join("content/citadel_addons/oneshot/report.json"),
+        fixture
+            .config
+            .root
+            .join("game/citadel_addons/oneshot/report.json"),
+        request.out.clone(),
+    ] {
+        request.report_path = Some(path);
+        assert!(sdk::build_resolved(&fixture.config, &request)
+            .unwrap_err()
+            .to_string()
+            .contains("report"));
     }
     assert!(!fixture.temp.path().join("fake proton.args").exists());
 }

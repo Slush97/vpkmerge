@@ -815,9 +815,18 @@ fn expected_output(config: &ResolvedSdkConfig, addon: &str, source: &Path) -> Re
         .to_str()
         .context("source path must be UTF-8")?
         .to_lowercase();
-    let relative = relative
-        .strip_suffix(".vmap")
-        .map_or_else(|| format!("{relative}_c"), |stem| format!("{stem}.vpk"));
+    let relative = match relative.rsplit_once('.') {
+        Some((stem, "vmap")) => format!("{stem}.vpk"),
+        Some((stem, "wav" | "mp3")) => format!("{stem}.vsnd_c"),
+        Some((stem, "css")) => format!("{stem}.vcss_c"),
+        Some((stem, "xml")) => format!("{stem}.vxml_c"),
+        Some((_, "png" | "psd" | "tga" | "jpg")) if relative.starts_with("panorama/images/") => {
+            anyhow::bail!(
+                "cannot compile {relative} directly: list it in a panorama_image_list manifest and compile panorama/image_compiler.vdata instead"
+            )
+        }
+        _ => format!("{relative}_c"),
+    };
     Ok(config
         .root
         .join("game/citadel_addons")
@@ -1453,9 +1462,13 @@ fn is_resource_source(path: &Path) -> bool {
                 | "vmat"
                 | "vtex"
                 | "vpcf"
+                | "wav"
+                | "mp3"
                 | "vsnd"
                 | "vsndevts"
                 | "vmix"
+                | "xml"
+                | "css"
                 | "vxml"
                 | "vcss"
                 | "vjs"
@@ -1620,12 +1633,24 @@ pub fn build_resolved(config: &ResolvedSdkConfig, request: &BuildRequest) -> Res
             ..CompileRequest::default()
         },
     )?;
-    ensure!(
-        compile_report.success(),
-        "resourcecompiler failed (exit {}, log: {})",
-        compile_report.exit_code,
-        compile_report.log_path.display()
-    );
+    if !compile_report.success() {
+        let mut message = format!(
+            "resourcecompiler failed (exit {}, log: {})",
+            compile_report.exit_code,
+            compile_report.log_path.display()
+        );
+        for line in compile_report
+            .diagnostics
+            .iter()
+            .flat_map(|d| d.message.lines())
+        {
+            if line.contains("Failed to find compiler for file") {
+                message.push('\n');
+                message.push_str(line);
+            }
+        }
+        anyhow::bail!(message);
+    }
     let packed_files = pack_compiled_assets(game.path(), &request.out)?;
     Ok(BuildReport {
         vpk: request.out.clone(),

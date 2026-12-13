@@ -71,7 +71,12 @@ if [[ $mode != stale ]]; then
     while IFS= read -r source; do
         source=${source%$'\r'}; source=${source#Z:}; source=${source//\\//}
         out=${source/\/content\//\/game\/}
-        out=${out%/*}/${out##*/}_c
+        case "${out,,}" in
+            *.wav|*.mp3) out=${out%.*}.vsnd;;
+            *.css) out=${out%.*}.vcss;;
+            *.xml) out=${out%.*}.vxml;;
+        esac
+        out=${out}_c
         mkdir -p "${out%/*}"
         printf 'new compiled output\n' > "$out"
         if [[ $mode == dependencies ]]; then
@@ -911,14 +916,15 @@ fn build_discovers_sources_and_packs_only_fresh_compiled_files() {
     assert!(!report.addon_kept);
     fixture.assert_removed(&report.addon_name);
     assert_eq!(report.vpk, request.out);
-    assert_eq!(report.compile_report.compiled_paths.len(), 2);
-    assert_eq!(report.compiled_count, 3);
+    assert_eq!(report.compile_report.compiled_paths.len(), 3);
+    assert_eq!(report.compiled_count, 4);
     assert_eq!(
         report.packed_files,
         [
             "models/extra.vtex_c",
             "models/hat.vmat_c",
-            "models/hat.vmdl_c"
+            "models/hat.vmdl_c",
+            "models/hat.vsnd_c"
         ]
     );
     let mut files = vpkmerge_core::inspect(&report.vpk).unwrap().file_paths;
@@ -1040,4 +1046,71 @@ fn failed_build_can_keep_addon_for_diagnosis() {
             .is_dir());
     }
     assert!(!request.out.exists());
+}
+
+#[test]
+fn aliases_use_compiled_paths_for_freshness_and_cleanup() {
+    let fixture = Fixture::new(false);
+    let mut request = fixture.request();
+    let content = fixture.config.root.join("content/citadel_addons/demo");
+    let game = fixture.config.root.join("game/citadel_addons/demo");
+    for (input, output) in [
+        ("sounds/tone.WaV", "sounds/tone.vsnd_c"),
+        ("sounds/song.MP3", "sounds/song.vsnd_c"),
+        ("panorama/styles/foo.CSS", "panorama/styles/foo.vcss_c"),
+        ("panorama/layout/bar.Xml", "panorama/layout/bar.vxml_c"),
+    ] {
+        put(&content.join(input), "source");
+        request.sources = vec![content.join(input)];
+        request.clean = false;
+        fixture.mode("success");
+        let report = sdk::compile_resolved(&fixture.config, &request).unwrap();
+        assert!(report.success(), "{report:?}");
+        assert_eq!(report.compiled_paths, [game.join(output)]);
+        fixture.mode("stale");
+        let stale = sdk::compile_resolved(&fixture.config, &request).unwrap();
+        assert!(!stale.success());
+        assert_eq!(stale.compiled_paths, Vec::<PathBuf>::new());
+        assert!(game.join(output).exists());
+        request.clean = true;
+        let missing = sdk::compile_resolved(&fixture.config, &request).unwrap();
+        assert!(!missing.success());
+        assert!(!game.join(output).exists());
+    }
+}
+
+#[test]
+fn aliases_and_direct_panorama_images_fail_before_launch() {
+    let fixture = Fixture::new(false);
+    let content = fixture.config.root.join("content/citadel_addons/demo");
+    let mut request = fixture.request();
+    for (a, b) in [
+        ("css", "vcss"),
+        ("xml", "vxml"),
+        ("wav", "vsnd"),
+        ("mp3", "wav"),
+    ] {
+        request.sources = vec![
+            content.join(format!("Foo.{a}")),
+            content.join(format!("foo.{b}")),
+        ];
+        for path in &request.sources {
+            put(path, "source");
+        }
+        let err = sdk::compile_resolved(&fixture.config, &request).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("conflicting compiled output paths"));
+    }
+    for ext in ["PNG", "psd", "tga", "jpg"] {
+        let image = content.join(format!("Panorama/Images/icons/foo.{ext}"));
+        put(&image, "image");
+        request.sources = vec![image];
+        let err = sdk::compile_resolved(&fixture.config, &request)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("panorama_image_list"));
+        assert!(err.contains("panorama/image_compiler.vdata"));
+    }
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
 }

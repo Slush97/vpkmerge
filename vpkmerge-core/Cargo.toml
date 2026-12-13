@@ -34,6 +34,9 @@ gltf = { version = "1", features = ["names"] }
 # tree through morphic.
 rayon = "1"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
 # Examples only: load externally-composited PNG overlays (e.g. pngover.rs) and
 # extract/resize a GLB's embedded albedo image (soul_import_additive.rs).

@@ -288,6 +288,7 @@ printf 'generated mesh' > "${out%/*}/generated.vmesh_c"
 mode=$(<"$0.mode")
 case "$mode" in
     fail) printf '2 compiled, 1 failed\n' > "$log"; exit 1;;
+    no_log) exit 1;;
     missing) printf 'no summary\n' > "$log"; exit 0;;
     file_link) ln -s "${0%/*}/outside/sentinel" "$addon/link.vmesh_c";;
     directory_link) ln -s "${0%/*}/outside" "$addon/escape";;
@@ -327,6 +328,7 @@ printf '2 compiled, 0 failed\n' > "$log"
     );
     for (mode, diagnostic) in [
         ("fail", "compile failed"),
+        ("no_log", "compile failed"),
         ("missing", "compile failed"),
         ("file_link", "symlink"),
         ("directory_link", "symlink"),
@@ -345,6 +347,8 @@ printf '2 compiled, 0 failed\n' > "$log"
             "{mode}: {failed}"
         );
         assert!(!root.join(format!("staging/{mode}/assets_dir.vpk")).exists());
+        assert!(root.join(format!("staging/{mode}/report.json")).is_file());
+        assert!(root.join(format!("staging/{mode}/compiler.log")).is_file());
         assert_eq!(fs::read(vpk).unwrap(), original);
         assert_eq!(
             fs::read(root.join("outside/sentinel")).unwrap(),

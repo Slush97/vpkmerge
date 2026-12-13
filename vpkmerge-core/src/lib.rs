@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 pub mod model;
 pub mod portrait;
 pub mod schema;
+#[expect(
+    clippy::collapsible_match,
+    reason = "keep SDK preflight identical to upstream 0fd96de"
+)]
 pub mod sdk;
 pub use model::{
     apply_model_edit_glb, bake_uv_atlas, bake_uv_mask, edit_model_geometry, export_femodel_json,

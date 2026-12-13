@@ -18,6 +18,7 @@ fn command(home: &Path) -> Command {
         "STEAM_COMPAT_DATA_PATH",
         "RC_LOG",
         "RC_CLEAN",
+        "RC_TIMEOUT_SECS",
         "CSDK_SKIP_STAMP_CHECK",
         "DEADLOCK_GAME_DIR",
     ] {
@@ -125,7 +126,7 @@ fi
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(json(&output)["exit_code"], code);
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, Vec::<u8>::new());
     }
 }
 
@@ -188,6 +189,19 @@ fn build_json_discovery_selection_cleanup_and_failure() {
     for name in ["a.vmdl", "b.vmat", "c.vtex", "mesh.obj"] {
         fs::write(source.join("models").join(name), name).unwrap();
     }
+    for name in [
+        "sounds/tone.wav",
+        "sounds/song.mp3",
+        "sounds/encoding.txt",
+        "panorama/styles/foo.css",
+        "panorama/layout/bar.xml",
+        "panorama/images/foo.png",
+        "panorama/image_compiler.vdata",
+    ] {
+        let path = source.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, name).unwrap();
+    }
     let launcher = temp.path().join("fake launcher");
     fs::write(
         &launcher,
@@ -200,11 +214,27 @@ while (($#)); do
         *) shift;;
     esac
 done
+if [[ $FAILED == missing* ]]; then
+    printf 'Failed to find compiler for file "unknown"\n0 compiled, 0 failed\n' > "$log"
+    [[ $FAILED == missing ]] || exit 1
+    exit 0
+fi
 count=0
 while IFS= read -r src; do
     src=${src%$'\r'}; src=${src#Z:}; src=${src//\\//}
-    test -f "${src%/*}/mesh.obj"
-    out=${src/\/content\//\/game\/}_c
+    out=${src/\/content\//\/game\/}
+    case "$src" in
+        *.wav|*.mp3) test -f "${src%/*}/encoding.txt"; out=${out%.*}.vsnd;;
+        *.css) out=${out%.*}.vcss;;
+        *.xml) out=${out%.*}.vxml;;
+        *.vdata)
+            test -f "${src%/*}/images/foo.png"
+            mkdir -p "${out%/*}/images"
+            printf 'texture' > "${out%/*}/images/foo_png.vtex_c";;
+        *.vmdl|*.vmat|*.vtex) test -f "${src%/*}/mesh.obj";;
+        *) exit 99;;
+    esac
+    out=${out}_c
     mkdir -p "${out%/*}"
     cp "$src" "$out"
     count=$((count+1))
@@ -236,7 +266,8 @@ printf '%d compiled, %d failed\n' "$count" "$FAILED" > "$log"
     let all = run("auto_dir", "0", &["--json"]);
     assert!(all.status.success(), "{all:?}");
     let report = json(&all);
-    assert_eq!(report["compiled_count"], 3);
+    assert_eq!(report["compiled_count"], 9);
+    assert_eq!(report["compile_report"]["summary"]["compiled"], 8);
     assert_eq!(report["compile_report"]["exit_code"], 0);
     assert_eq!(report["addon_name"], "auto_dir");
     assert_eq!(report["addon_kept"], false);
@@ -245,8 +276,25 @@ printf '%d compiled, %d failed\n' "$count" "$FAILED" > "$log"
         vpkmerge_core::inspect(temp.path().join("auto_dir.vpk"))
             .unwrap()
             .file_count,
-        3
+        9
     );
+    let vpk = temp.path().join("auto_dir.vpk");
+    for (path, contents) in [
+        ("sounds/tone.vsnd_c", "sounds/tone.wav"),
+        ("sounds/song.vsnd_c", "sounds/song.mp3"),
+        ("panorama/styles/foo.vcss_c", "panorama/styles/foo.css"),
+        ("panorama/layout/bar.vxml_c", "panorama/layout/bar.xml"),
+        (
+            "panorama/image_compiler.vdata_c",
+            "panorama/image_compiler.vdata",
+        ),
+        ("panorama/images/foo_png.vtex_c", "texture"),
+    ] {
+        assert_eq!(
+            vpkmerge_core::read_vpk_entry(&vpk, path).unwrap(),
+            contents.as_bytes()
+        );
+    }
 
     let selected = run(
         "selected",
@@ -275,10 +323,53 @@ printf '%d compiled, %d failed\n' "$count" "$FAILED" > "$log"
         .unwrap()
         .contains("resourcecompiler failed"));
     assert!(!temp.path().join("failed.vpk").exists());
+    for mode in ["missing", "missing_nonzero"] {
+        let result = run(mode, mode, &["--json"]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(json(&result)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Failed to find compiler for file"));
+    }
+
+    let image = run(
+        "image",
+        "0",
+        &["--json", "--source", "panorama/images/foo.png"],
+    );
+    assert_eq!(image.status.code(), Some(1));
+    let error = json(&image);
+    let message = error["error"].as_str().unwrap();
+    assert!(message.contains("panorama_image_list"));
+    assert!(message.contains("panorama/image_compiler.vdata"));
+
+    fs::write(source.join("panorama/styles/foo.vcss"), "alias").unwrap();
+    let collision = run("collision", "0", &["--json"]);
+    assert_eq!(collision.status.code(), Some(1));
+    assert!(json(&collision)["error"]
+        .as_str()
+        .unwrap()
+        .contains("conflicting compiled output paths"));
     for side in ["content", "game"] {
         let addons = root.join(side).join("citadel_addons");
         assert!(!addons.join("auto_dir").exists());
         assert!(!addons.join("failed").exists());
         assert!(addons.join("selected").is_dir());
+    }
+}
+
+#[test]
+fn invalid_timeout_environment_is_rejected_before_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    for value in ["0", "-1", "abc"] {
+        let output = command(temp.path())
+            .args(["sdk", "rc", "demo", "--json", "--csdk-root"])
+            .arg(temp.path().join("sdk"))
+            .env("RC_TIMEOUT_SECS", value)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = json(&output);
+        assert!(error.to_string().contains("RC_TIMEOUT_SECS"), "{error}");
     }
 }

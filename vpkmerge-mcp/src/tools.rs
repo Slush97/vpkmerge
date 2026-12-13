@@ -109,25 +109,7 @@ impl Engine {
     fn compile_assets_inner(&self, p: &CompileAssetsParams) -> Result<CompiledAssets> {
         use vpkmerge_core::sdk;
         validate_run_name(&p.name)?;
-        ensure!(!p.sources.is_empty(), "sources must not be empty");
-        let source = PathBuf::from(&p.source_tree);
-        safe_directory_path(&source)?;
-        ensure!(
-            source.is_dir(),
-            "sourceTree is not a directory: {}",
-            source.display()
-        );
-        let files = source_files(&source)?;
-        for selected in &p.sources {
-            ensure!(
-                safe_relative_source(selected),
-                "unsafe relative source: {selected}"
-            );
-            ensure!(
-                files.contains(&PathBuf::from(selected)),
-                "source does not exist: {selected}"
-            );
-        }
+        let source = validate_sources(p)?;
         let status = self.sdk_status()?.sdk;
         ensure!(
             status.ready,
@@ -179,28 +161,37 @@ impl Engine {
             !content.exists() && !game.exists(),
             "addon destination already exists"
         );
-        for parent in [&content_parent, &game_parent, &self.config.staging] {
-            std::fs::create_dir_all(parent)?;
-        }
+        std::fs::create_dir_all(&self.config.staging)?;
         std::fs::create_dir(&run)?;
-        let _content_guard = TemporaryAddon::create(&content)?;
-        let _game_guard = TemporaryAddon::create(&game)?;
-        for relative in files {
-            let destination = content.join(&relative);
-            std::fs::create_dir_all(destination.parent().context("source parent missing")?)?;
-            std::fs::copy(source.join(relative), destination)?;
-        }
         config.log_path = Some(run.join("compiler.log"));
-        let report = sdk::compile_resolved(
-            &config,
-            &sdk::CompileRequest {
-                addon,
-                sources: p.sources.iter().map(|path| content.join(path)).collect(),
-                ..sdk::CompileRequest::default()
-            },
-        )
+        let report_path = run.join("report.json");
+        let request = sdk::BuildRequest {
+            source_dir: source,
+            sources: p.sources.iter().map(PathBuf::from).collect(),
+            out: run.join("assets_dir.vpk"),
+            addon: Some(addon),
+            keep_addon: false,
+            report_path: Some(report_path.clone()),
+        };
+        let build = crate::sdk_guard::with_output_checks(&config, &game, &report_path, |guarded| {
+            sdk::build_resolved(guarded, &request)
+        })
         .with_context(|| format!("compiler run retained at {}", run.display()))?;
-        pack_compiled_assets(report, &game, &run)
+        let report = build.compile_report;
+        let summary = report
+            .summary
+            .context("successful compile has no summary")?;
+        let vpk = build.vpk.display().to_string();
+        Ok(CompiledAssets {
+            compiled: summary.compiled,
+            failed: summary.failed,
+            next_call: format!("inspect_mod({{vpk: {vpk:?}}})"),
+            vpk,
+            entries: build.packed_files,
+            log_path: report.log_path.display().to_string(),
+            report_path: report_path.display().to_string(),
+            report,
+        })
     }
 }
 
@@ -223,81 +214,27 @@ fn validate_run_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-struct TemporaryAddon<'a>(&'a Path);
-
-impl<'a> TemporaryAddon<'a> {
-    fn create(path: &'a Path) -> Result<Self> {
-        std::fs::create_dir(path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for TemporaryAddon<'_> {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(self.0) {
-            eprintln!(
-                "Could not remove temporary addon {}: {error}",
-                self.0.display()
-            );
-        }
-    }
-}
-
-fn pack_compiled_assets(
-    report: vpkmerge_core::sdk::CompileReport,
-    game: &Path,
-    run: &Path,
-) -> Result<CompiledAssets> {
-    let report_path = run.join("report.json");
-    std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+fn validate_sources(p: &CompileAssetsParams) -> Result<PathBuf> {
+    ensure!(!p.sources.is_empty(), "sources must not be empty");
+    let source = PathBuf::from(&p.source_tree);
+    safe_directory_path(&source)?;
     ensure!(
-        report.success(),
-        "compile failed; log: {}; report: {}; diagnostics: {}",
-        report.log_path.display(),
-        report_path.display(),
-        serde_json::to_string(&report)?
+        source.is_dir(),
+        "sourceTree is not a directory: {}",
+        source.display()
     );
-    safe_directory_path(game)?;
-    let root = game.canonicalize()?;
-    let mut files = source_files(game)?;
-    files.sort();
-    let mut packed = Vec::new();
-    for relative in files {
-        let path = game.join(&relative);
-        safe_directory_path(&path)?;
+    let files = source_files(&source)?;
+    for selected in &p.sources {
         ensure!(
-            path.canonicalize()?.starts_with(&root),
-            "output escapes addon"
+            safe_relative_source(selected),
+            "unsafe relative source: {selected}"
         );
-        packed.push((
-            relative.to_string_lossy().replace('\\', "/"),
-            std::fs::read(path)?,
-        ));
+        ensure!(
+            files.contains(&PathBuf::from(selected)),
+            "source does not exist: {selected}"
+        );
     }
-    let vpk = run.join("assets_dir.vpk");
-    vpkmerge_core::pack(
-        &packed
-            .iter()
-            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
-            .collect::<Vec<_>>(),
-        &vpk,
-    )?;
-    Ok(CompiledAssets {
-        compiled: report
-            .summary
-            .context("successful compile has no summary")?
-            .compiled,
-        failed: report
-            .summary
-            .context("successful compile has no summary")?
-            .failed,
-        next_call: format!("inspect_mod({{vpk: {:?}}})", vpk.display().to_string()),
-        vpk: vpk.display().to_string(),
-        entries: packed.into_iter().map(|(path, _)| path).collect(),
-        log_path: report.log_path.display().to_string(),
-        report_path: report_path.display().to_string(),
-        report,
-    })
+    Ok(source)
 }
 
 fn safe_relative_source(path: &str) -> bool {
@@ -3038,6 +2975,12 @@ printf '1 compiled, 0 failed\n' > "$log"
         assert!(first.next_call.contains("inspect_mod"));
         assert!(Path::new(&first.log_path).is_file());
         assert!(Path::new(&first.report_path).is_file());
+        assert_eq!(first.report.status.config.proton, root.join("launcher"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&first.report_path).unwrap())
+                .unwrap(),
+            serde_json::to_value(&first.report).unwrap()
+        );
         assert!(first
             .report
             .filelist_path
@@ -3061,6 +3004,7 @@ printf '1 compiled, 0 failed\n' > "$log"
         assert_clean();
         assert!(!root.join("staging/failure/assets_dir.vpk").exists());
         assert!(root.join("staging/failure/report.json").is_file());
+        assert!(root.join("staging/failure/compiler.log").is_file());
         assert_eq!(fs::read(&first.vpk).unwrap(), original);
         let argv = fs::read_to_string(root.join("launcher.args")).unwrap();
         assert!(!argv.contains("-outroot") && !argv.contains("-consolelog"));

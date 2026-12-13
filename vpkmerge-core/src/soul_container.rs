@@ -1857,6 +1857,7 @@ fn compile_with_resourcecompiler(
             sources: vec![source_vmdl],
             extra_args: backend.extra_args.clone(),
             clean: false,
+            timeout_secs: None,
         },
     )?;
     if !report.success() {

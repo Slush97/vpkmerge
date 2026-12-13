@@ -3,7 +3,7 @@
 
 Mounts optional mod VPKs into an isolated symlinked retail Deadlock stage,
 boots a local map inside headless gamescope, attaches GStreamer (pipewiresrc +
-NVENC) to gamescope's PipeWire video stream, drives hero selection, camera,
+H.264) to gamescope's PipeWire video stream, drives hero selection, camera,
 and ability casting over VConsole2, then produces crisp MP4 and GIF outputs.
 """
 import argparse
@@ -118,6 +118,33 @@ def validate_stage(retail, stage):
         raise ValueError("Retail and stage directories must be separate")
 
 
+STAGE_LOCAL = {"addons", "screenshots", "logs", "console.log", "capture_mod", "gameinfo.gi"}
+
+
+def ensure_symlink(dst: Path, target: Path):
+    if dst.is_symlink():
+        if dst.resolve() == target.resolve():
+            return
+        dst.unlink()
+    elif dst.is_dir():
+        shutil.rmtree(dst)
+    else:
+        dst.unlink(missing_ok=True)
+    dst.symlink_to(target)
+
+
+def stage_directory(dst):
+    if dst.is_symlink():
+        dst.unlink()
+    dst.mkdir(exist_ok=True)
+
+
+def prune_links(dst, source):
+    for entry in dst.iterdir():
+        if entry.name not in STAGE_LOCAL and entry.is_symlink() and not (source / entry.name).exists():
+            entry.unlink()
+
+
 def stage_capture_tree(retail: Path, stage: Path, mods: list[Path]):
     retail = retail.resolve(strict=True)
     stage = stage.resolve()
@@ -129,49 +156,31 @@ def stage_capture_tree(retail: Path, stage: Path, mods: list[Path]):
         if item.name == "bin":
             # bin/win64 must be a real dir with deadlock.exe copied (1 MB) so
             # Source 2 resolves GAMEROOT to `stage`, not `retail`.
-            if dst.is_symlink():
-                dst.unlink()
-            (dst / "win64").mkdir(parents=True, exist_ok=True)
+            stage_directory(dst)
             for bitem in item.iterdir():
-                if bitem.name == "win64":
-                    for f in bitem.iterdir():
-                        fdst = dst / "win64" / f.name
-                        if f.name == "deadlock.exe":
-                            if fdst.is_symlink():
-                                fdst.unlink()
-                            if not fdst.exists() or fdst.stat().st_size != f.stat().st_size:
-                                shutil.copyfile(f, fdst)
-                        else:
-                            if not fdst.is_symlink() or fdst.resolve() != f.resolve():
-                                if fdst.is_symlink() or fdst.exists():
-                                    if fdst.is_dir() and not fdst.is_symlink():
-                                        shutil.rmtree(fdst)
-                                    else:
-                                        fdst.unlink()
-                                fdst.symlink_to(f)
-                else:
-                    bdst = dst / bitem.name
-                    if not bdst.is_symlink():
-                        if bdst.exists():
-                            shutil.rmtree(bdst) if bdst.is_dir() else bdst.unlink()
-                        bdst.symlink_to(bitem)
-        elif item.name in ("citadel", "core"):
-            if dst.is_symlink():
-                dst.unlink()
-            dst.mkdir(parents=True, exist_ok=True)
-            for child in item.iterdir():
-                if child.name in ("addons", "screenshots", "logs", "console.log", "capture_mod", "gameinfo.gi"):
+                folder = dst / bitem.name
+                if bitem.name != "win64":
+                    ensure_symlink(folder, bitem)
                     continue
-                cdst = dst / child.name
-                if not cdst.is_symlink():
-                    if cdst.exists():
-                        shutil.rmtree(cdst) if cdst.is_dir() else cdst.unlink()
-                    cdst.symlink_to(child)
+                stage_directory(folder)
+                prune_links(folder, bitem)
+                for f in bitem.iterdir():
+                    fdst = folder / f.name
+                    if f.name == "deadlock.exe":
+                        if fdst.is_symlink():
+                            fdst.unlink()
+                        if not fdst.exists() or fdst.stat().st_size != f.stat().st_size:
+                            shutil.copyfile(f, fdst)
+                    else:
+                        ensure_symlink(fdst, f)
+        elif item.name in ("citadel", "core"):
+            stage_directory(dst)
+            prune_links(dst, item)
+            for child in item.iterdir():
+                if child.name not in STAGE_LOCAL:
+                    ensure_symlink(dst / child.name, child)
         else:
-            if not dst.is_symlink():
-                if dst.exists():
-                    shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
-                dst.symlink_to(item)
+            ensure_symlink(dst, item)
 
     (stage / "citadel/screenshots").mkdir(parents=True, exist_ok=True)
     (stage / "citadel/logs").mkdir(parents=True, exist_ok=True)
@@ -234,7 +243,28 @@ def find_gamescope_pw_node(launch_log: Path) -> int | None:
     return None
 
 
-def start_pipewire_recorder(node_id: int, raw_mkv: Path) -> subprocess.Popen:
+def check_runtime_deps():
+    required = ("gamescope", "gst-launch-1.0", "gst-inspect-1.0", "ffmpeg", "ffprobe", "stdbuf")
+    missing = [tool for tool in required if not shutil.which(tool)]
+    if missing:
+        raise RuntimeError("Missing capture tools on PATH: " + ", ".join(missing))
+
+
+def select_h264_encoder():
+    candidates = [
+        ["nvh264enc", "bitrate=12000", "rc-mode=cbr"],
+        ["vaapih264enc", "bitrate=12000", "rate-control=cbr"],
+        ["x264enc", "bitrate=12000", "tune=zerolatency", "speed-preset=veryfast"],
+    ]
+    for encoder in candidates:
+        probe = subprocess.run(["gst-inspect-1.0", encoder[0]], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, check=False)
+        if probe.returncode == 0:
+            return encoder
+    raise RuntimeError("No GStreamer H.264 encoder found. Install nvh264enc, vaapih264enc or x264enc.")
+
+
+def start_pipewire_recorder(node_id: int, raw_mkv: Path, encoder: list[str]) -> subprocess.Popen:
     raw_mkv.parent.mkdir(parents=True, exist_ok=True)
     if raw_mkv.exists():
         raw_mkv.unlink()
@@ -243,7 +273,7 @@ def start_pipewire_recorder(node_id: int, raw_mkv: Path) -> subprocess.Popen:
         "pipewiresrc", f"path={node_id}", "do-timestamp=true", "keepalive-time=100",
         "!", "videoconvert",
         "!", "video/x-raw,format=NV12",
-        "!", "nvh264enc", "bitrate=12000", "rc-mode=cbr",
+        "!", *encoder,
         "!", "h264parse",
         "!", "matroskamux",
         "!", "filesink", f"location={raw_mkv}",
@@ -280,6 +310,8 @@ def contact_sheet(mp4, output):
     duration = float(subprocess.check_output([
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "csv=p=0", str(mp4)], text=True))
+    if not math.isfinite(duration) or duration <= 0:
+        raise RuntimeError(f"Contact sheet requires a positive finite duration, got {duration}")
     filters = f"fps={6 / duration:.12f},scale=480:-2,tile=3x2:padding=3:margin=3"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(mp4),
                     "-vf", filters, "-frames:v", "1", str(output)], check=True)
@@ -415,6 +447,8 @@ def stage_capture_assets(args):
 
 
 def capture(args):
+    check_runtime_deps()
+    encoder = select_h264_encoder()
     hero = args.hero if args.hero.startswith("hero_") else f"hero_{args.hero}"
     stage_capture_assets(args)
     args.prefix.mkdir(parents=True, exist_ok=True)
@@ -500,7 +534,12 @@ def capture(args):
             client.drain(3.0)
             client.send_cmd("citadel_hero_testing_give_abilities")
             client.send_cmd("citadel_ability_cooldown_max 1")
-            if not args.keep_hud:
+            client.send_cmd("citadel_camera_overrides_enabled 0")
+            if args.keep_hud:
+                client.send_cmd("citadel_hud_visible 1")
+                client.send_cmd("cl_drawhud 1")
+                client.send_cmd("r_drawpanorama 1")
+            else:
                 client.send_cmd("citadel_hud_visible 0")
                 if args.studio:
                     client.send_cmd("cl_drawhud 0")
@@ -517,9 +556,9 @@ def capture(args):
                 client.send_cmd(extra)
             client.drain(1.0)
 
-            # 3. Start GStreamer NVENC PipeWire recording (unpauses gamescope swapchain!)
-            print(f"[capture] Starting PipeWire NVENC recording (node {node_id})...", flush=True)
-            gst_proc = start_pipewire_recorder(node_id, raw_mp4)
+            # 3. Start GStreamer H.264 PipeWire recording (unpauses gamescope swapchain!)
+            print(f"[capture] Starting PipeWire {encoder[0]} recording (node {node_id})...", flush=True)
+            gst_proc = start_pipewire_recorder(node_id, raw_mp4, encoder)
             recording_start = time.monotonic()
             time.sleep(1.5)
             if gst_proc.poll() is not None:
@@ -535,22 +574,27 @@ def capture(args):
                 print("GStreamer output:", gst_out, file=sys.stderr)
             gst_proc = None
 
-            if args.studio:
+            if args.studio or args.turntable:
                 # Camera overrides are archived across launches.
                 client.send_cmd("citadel_camera_overrides_enabled 0")
             client.send_cmd("quit")
             time.sleep(1.0)
         finally:
+            if client:
+                if args.studio or args.turntable:
+                    with contextlib.suppress(OSError):
+                        client.send_cmd("citadel_camera_overrides_enabled 0")
+                client.close()
+            # Stop the separate gamescope session before any potentially slow recorder wait.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
             if gst_proc and gst_proc.poll() is None:
                 gst_proc.send_signal(signal.SIGINT)
                 try:
                     gst_proc.wait(timeout=5)
                 except Exception:
                     gst_proc.kill()
-            if client:
-                client.close()
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=6)
             except Exception:
                 try:
@@ -566,7 +610,7 @@ def capture(args):
     if not raw_mp4.is_file() or raw_mp4.stat().st_size < 10_000:
         raise RuntimeError(f"PipeWire capture produced empty/missing {raw_mp4}")
 
-    print(f"[capture] Raw NVENC capture: {raw_mp4.stat().st_size} bytes; finalizing MP4 & GIF...", flush=True)
+    print(f"[capture] Raw H.264 capture: {raw_mp4.stat().st_size} bytes; finalizing MP4 & GIF...", flush=True)
     finalize_outputs(raw_mp4, args.out_mp4, args.out_gif, args.gif_width, args.gif_fps, trim_start=trim_start)
     print(f"[capture] Wrote MP4: {args.out_mp4} ({args.out_mp4.stat().st_size} bytes)")
     if args.out_gif:

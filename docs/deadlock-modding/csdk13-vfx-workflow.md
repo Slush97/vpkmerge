@@ -76,8 +76,12 @@ The smoke tests checked generated files. Verify rendering and playback in-game.
 
 ## Verify headlessly
 
-With gamescope, PipeWire, GStreamer NVENC, Proton Experimental and FFmpeg
+With gamescope, PipeWire, GStreamer, Proton Experimental and FFmpeg
 (including ffprobe) available, call MCP `capture_ability` with a new run name.
+Before launch, `gst-inspect-1.0` checks for `nvh264enc`, then `vaapih264enc`,
+then low-latency software `x264enc`. Install at least one of these encoders.
+MCP allows 180 seconds per capture by default. Set `VPKMERGE_CAPTURE_TIMEOUT_SECS`
+to a positive integer to change the limit.
 
 ```json
 {"hero":"chrono","ability":1,"name":"pulse-v2","mods":["/absolute/pulse_dir.vpk"],"contactSheet":true}
@@ -108,8 +112,15 @@ deadlock-capture-ability --hero yamato --turntable --studio gray --mod /absolute
 deadlock-capture-ability --hero chrono --studio dark --pitch 24 --yaw 44 --mod /absolute/pulse_dir.vpk --out-mp4 pulse.mp4
 ```
 
-Run `python3 build_studios.py` in the local studios directory with CSDK 13,
-Proton and Pillow installed. Each preset needs both `studio_<preset>_dir.vpk`
+Run `python3 tools/build_studios.py` from the repository root with CSDK 13,
+Proton and Pillow installed. Append `gray` or `dark` to build one preset.
+The default output is `/mnt/storage/deadlock-capture/studios`. Override it
+with `--out-dir` or set `DEADLOCK_CAPTURE_STUDIOS` for both build and capture.
+The builder locks `.vpkmerge-rc.lock` in the Proton prefix selected by
+`RC_COMPAT_DATA_PATH`, then `STEAM_COMPAT_DATA_PATH`, defaulting to
+`/mnt/storage/proton-csdk13-rc`.
+
+Each preset needs both `studio_<preset>_dir.vpk`
 and `maps/capture_studio_<preset>.vpk`. The helper looks in `studios` beside
 the stage directory, or in `DEADLOCK_CAPTURE_STUDIOS` when set. User mods
 retain their mount order and are listed separately from the studio in JSON.
@@ -120,4 +131,6 @@ Call `capture_ability` with `{"hero":"chrono","name":"skin-v1","turntable":true}
 or run `deadlock-capture-ability --turntable --hero chrono --out-mp4 skin.mp4`.
 After a short walk, `citadel_camera_inspect_mode 1` sweeps 360° from the
 front. Mode 2 locks a front three-quarter view for the selected ability.
-Add `--no-ability` on the CLI for the orbit alone.
+For the orbit alone, add `--no-ability` (MCP `"noAbility": true`). This requires
+turntable mode and returns `"ability": null`. For a cast that needs no confirmation
+click, use `--no-confirm` (MCP `"noConfirm": true`).

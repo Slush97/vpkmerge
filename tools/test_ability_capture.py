@@ -16,6 +16,84 @@ from tools import ability_capture as capture
 
 
 class CaptureTests(unittest.TestCase):
+    def test_stage_repairs_and_prunes_links(self):
+        retail, stage, old = self.root / "retail", self.root / "stage", self.root / "old"
+        old.mkdir()
+        folders = ("bin/win64", "citadel", "core")
+        for folder in folders:
+            (retail / folder).mkdir(parents=True)
+            (stage / folder).mkdir(parents=True)
+            (stage / folder / "stale").symlink_to(old)
+            (stage / folder / "local").touch()
+        (retail / "citadel/gameinfo.gi").write_text("Game citadel\n")
+        (stage / "citadel/addons").symlink_to(old)
+        for folder in ("", "bin", *folders):
+            (retail / folder / "asset").touch()
+            (stage / folder / "asset").symlink_to(old)
+        capture.stage_capture_tree(retail, stage, [])
+        for folder in ("", "bin", *folders):
+            self.assertEqual((stage / folder / "asset").resolve(), retail / folder / "asset")
+        for folder in folders:
+            self.assertFalse((stage / folder / "stale").is_symlink())
+            self.assertTrue((stage / folder / "local").is_file())
+        self.assertEqual((stage / "citadel/addons").resolve(), old)
+        shutil.rmtree(stage / "bin/win64")
+        (stage / "bin/win64").symlink_to(old)
+        capture.stage_capture_tree(retail, stage, [])
+        self.assertFalse((stage / "bin/win64").is_symlink())
+        self.assertEqual(list(old.iterdir()), [])
+
+    def test_preflight(self):
+        with patch.object(capture.shutil, "which", return_value=None), \
+                self.assertRaisesRegex(RuntimeError, "gamescope.*gst-launch.*ffmpeg.*ffprobe"):
+            capture.check_runtime_deps()
+        for index, name in enumerate(["nvh264enc", "vaapih264enc", "x264enc"]):
+            with patch.object(subprocess, "run", side_effect=[Mock(returncode=1)] * index +
+                              [Mock(returncode=0)]):
+                encoder = capture.select_h264_encoder()
+                self.assertEqual(encoder[0], name)
+                if index == 2:
+                    self.assertIn("tune=zerolatency", encoder)
+        with patch.object(subprocess, "run", return_value=Mock(returncode=1)), \
+                self.assertRaisesRegex(RuntimeError, "No GStreamer"):
+            capture.select_h264_encoder()
+        with patch.object(subprocess, "check_output", return_value="0"), \
+                self.assertRaisesRegex(RuntimeError, "positive"):
+            capture.contact_sheet("clip", self.root / "out.png")
+
+    def test_archived_state_and_failure_cleanup(self):
+        for flags in ([], ["--turntable"], ["--studio", "gray"]):
+            args = capture.parse_args(["--hero", "chrono", "--out-mp4", "out.mp4", "--keep-hud",
+                                       "--stage", str(self.root / "game"), "--prefix", str(self.root / "p"),
+                                       "--proton", str(self.root / "proton"), *flags])
+            client = Mock()
+
+            def fail_after_setup(*args):
+                client.send_cmd.side_effect = OSError("disconnected")
+                raise RuntimeError("recorder failed")
+
+            def launch(*a, **kw):
+                (self.root / "capture_engine.log").write_text(f"Created physics for {args.map}")
+                return Mock(**{"poll.return_value": None})
+
+            with patch.object(capture, "check_runtime_deps"), \
+                    patch.object(capture, "select_h264_encoder", return_value=["x264enc"]), \
+                    patch.object(capture, "stage_capture_assets"), \
+                    patch.object(subprocess, "Popen", side_effect=launch), \
+                    patch.object(capture, "find_gamescope_pw_node", return_value=1), \
+                    patch.object(capture, "VConsoleClient", return_value=client), \
+                    patch.object(capture, "start_pipewire_recorder", side_effect=fail_after_setup), \
+                    patch.object(os, "killpg"), contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaisesRegex(RuntimeError, "recorder failed"):
+                capture.capture(args)
+            commands = [call.args[0] for call in client.send_cmd.call_args_list]
+            start = commands.index("citadel_ability_cooldown_max 1") + 1
+            reset = "citadel_camera_overrides_enabled 0"
+            self.assertEqual(commands[start:start+4], [reset, "citadel_hud_visible 1",
+                                                        "cl_drawhud 1", "r_drawpanorama 1"])
+            self.assertEqual(commands.count(reset), 2 if flags else 1)
+            client.close.assert_called_once()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

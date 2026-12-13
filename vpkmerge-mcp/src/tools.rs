@@ -2350,6 +2350,13 @@ impl Engine {
 
 // ---------------------------------------------------------------- capture_ability
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioPreset {
+    Gray,
+    Dark,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CaptureAbilityParams {
@@ -2363,7 +2370,7 @@ pub struct CaptureAbilityParams {
     /// Absolute paths to VPKs in mount order.
     pub mods: Option<Vec<PathBuf>>,
     /// Blank studio preset, gray for skins or dark for effects.
-    pub studio: Option<String>,
+    pub studio: Option<StudioPreset>,
     /// Seconds after casting, default 6.
     pub duration: Option<f32>,
     /// Downward camera angle in degrees.
@@ -2378,6 +2385,12 @@ pub struct CaptureAbilityParams {
     pub spawn_dummy: Option<bool>,
     /// Orbit the hero once before casting from a front three-quarter view, default false.
     pub turntable: Option<bool>,
+    /// Record the orbit alone. Requires turntable=true.
+    #[serde(alias = "no_ability")]
+    pub no_ability: Option<bool>,
+    /// Skip the confirmation click after pressing the ability.
+    #[serde(alias = "no_confirm")]
+    pub no_confirm: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -2388,9 +2401,9 @@ pub struct CapturedAbility {
     #[serde(alias = "contact_sheet")]
     pub contact_sheet: Option<PathBuf>,
     pub hero: String,
-    pub ability: u8,
+    pub ability: Option<u8>,
     pub mods: Vec<PathBuf>,
-    pub studio: Option<String>,
+    pub studio: Option<StudioPreset>,
     pub duration: f32,
     pub width: u32,
     pub height: u32,
@@ -2399,15 +2412,79 @@ pub struct CapturedAbility {
     pub next_call: String,
 }
 
-fn add_capture_studio(cmd: &mut std::process::Command, studio: Option<&str>) -> Result<()> {
+fn add_capture_studio(cmd: &mut std::process::Command, studio: Option<StudioPreset>) {
     if let Some(preset) = studio {
-        ensure!(
-            matches!(preset, "gray" | "dark"),
-            "studio must be gray or dark"
-        );
-        cmd.arg("--studio").arg(preset);
+        cmd.arg("--studio").arg(match preset {
+            StudioPreset::Gray => "gray",
+            StudioPreset::Dark => "dark",
+        });
     }
-    Ok(())
+}
+
+fn run_capture(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::{Output, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("launch capture helper (set VPKMERGE_CAPTURE_SCRIPT)")?;
+    let start = Instant::now();
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    loop {
+        if let Some(status) = child.try_wait()? {
+            // Descendants can inherit the pipes. Never block on join past the deadline.
+            if stdout.is_finished() && stderr.is_finished() {
+                return Ok(Output {
+                    status,
+                    stdout: stdout
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("capture stdout reader panicked"))??,
+                    stderr: stderr
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("capture stderr reader panicked"))??,
+                });
+            }
+        }
+        if start.elapsed() >= timeout {
+            #[cfg(unix)]
+            {
+                use rustix::process::{kill_process_group, Pid, Signal};
+                let group = Pid::from_child(&child);
+                // Let Python unwind its finally block and stop the separate gamescope session.
+                let _ = kill_process_group(group, Signal::INT);
+                for _ in 0..50 {
+                    if child.try_wait()?.is_some() && stdout.is_finished() && stderr.is_finished() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let _ = kill_process_group(group, Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("capture timed out after {timeout:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 impl Engine {
@@ -2438,6 +2515,10 @@ impl Engine {
 
     pub fn capture_ability(&self, p: &CaptureAbilityParams) -> Result<CapturedAbility> {
         validate_run_name(&p.name)?;
+        ensure!(
+            p.no_ability != Some(true) || p.turntable == Some(true),
+            "noAbility requires turntable=true"
+        );
         let ability = p.ability.unwrap_or(1);
         let duration = p.duration.unwrap_or(6.0);
         ensure!((1..=4).contains(&ability), "ability must be 1..4");
@@ -2454,7 +2535,7 @@ impl Engine {
         );
         let staging = &self.config.staging;
         let mut cmd = self.capture_command()?;
-        add_capture_studio(&mut cmd, p.studio.as_deref())?;
+        add_capture_studio(&mut cmd, p.studio);
         let run = staging.join(&p.name);
         let mp4 = run.join("capture.mp4");
         let gif = run.join("capture.gif");
@@ -2500,12 +2581,16 @@ impl Engine {
         if p.turntable.unwrap_or(false) {
             cmd.arg("--turntable");
         }
+        if p.no_ability.unwrap_or(false) {
+            cmd.arg("--no-ability");
+        }
+        if p.no_confirm.unwrap_or(false) {
+            cmd.arg("--no-confirm");
+        }
         std::fs::create_dir_all(staging)?;
         std::fs::create_dir(&run)
             .with_context(|| format!("need a new staging directory: {}", run.display()))?;
-        let output = cmd
-            .output()
-            .context("launch capture helper (set VPKMERGE_CAPTURE_SCRIPT)")?;
+        let output = run_capture(&mut cmd, self.config.capture_timeout)?;
         ensure!(
             output.status.success(),
             "capture failed ({}): {}",
@@ -2798,8 +2883,8 @@ mod tests {
     #[test]
     fn capture_studio_arguments() {
         let mut cmd = std::process::Command::new("capture");
-        add_capture_studio(&mut cmd, None).unwrap();
-        assert!(add_capture_studio(&mut cmd, Some("blue")).is_err());
+        add_capture_studio(&mut cmd, None);
+        assert!(serde_json::from_str::<StudioPreset>(r#""blue""#).is_err());
         assert_eq!(cmd.get_args().count(), 0);
         for preset in ["gray", "dark"] {
             let mut cmd = std::process::Command::new("capture");
@@ -2807,7 +2892,7 @@ mod tests {
                 serde_json::json!({"hero":"chrono", "name":"skin", "studio":preset}),
             )
             .unwrap();
-            add_capture_studio(&mut cmd, params.studio.as_deref()).unwrap();
+            add_capture_studio(&mut cmd, params.studio);
             assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--studio", preset]);
         }
     }

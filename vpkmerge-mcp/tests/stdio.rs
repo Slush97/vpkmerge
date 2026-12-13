@@ -31,6 +31,7 @@ impl Host {
             .env("PROTON", home.join("missing-proton"))
             .env("STEAM_ROOT", home.join("steam"))
             .env("RC_COMPAT_DATA_PATH", home.join("prefix"))
+            .env("VPKMERGE_CAPTURE_TIMEOUT_SECS", "1")
             .env("VPKMERGE_CAPTURE_SCRIPT", home.join("fake_capture.py"))
             .env("HOME", home)
             .env("VPKMERGE_STAGING_DIR", home.join("staging"))
@@ -106,6 +107,7 @@ fn serves_tools_docs_and_recoverable_errors() {
     let mut host = Host::start(home.path());
 
     let tools = host.request("tools/list", &json!({}));
+    check_capture_schema(&tools);
     let mut names: Vec<&str> = tools["tools"]
         .as_array()
         .unwrap()
@@ -372,7 +374,11 @@ assert "--json" in args
 mp4, gif = value("--out-mp4"), value("--out-gif")
 sheet = value("--contact-sheet") if "--contact-sheet" in args else None
 mods = [args[i+1] for i, arg in enumerate(args) if arg == "--mod"]
-assert ("--turntable" in args) == bool(mods)
+orbit = "--no-ability" in args
+assert ("--turntable" in args) == (bool(mods) or orbit)
+assert ("--no-confirm" in args) == bool(mods)
+if orbit:
+    assert value("--studio") == "gray"
 if mods:
     assert value("--pitch") == "-7" and value("--yaw") == "20"
     assert "--spawn-dummy" in args and sheet is None
@@ -382,7 +388,7 @@ for path in [mp4, gif, sheet]:
     if path:
         pathlib.Path(path).write_bytes(b"mock")
 print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"),
-    ability=int(value("--ability")), mods=mods, duration=float(value("--duration")),
+    ability=None if orbit else int(value("--ability")), studio="gray" if orbit else None, mods=mods, duration=float(value("--duration")),
     width=1280, height=720, fps=60)))
 "#,
     )
@@ -391,6 +397,7 @@ print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"
         json!({"hero":"chrono","name":"../outside"}),
         json!({"hero":"chrono","name":"test","mods":["relative.vpk"]}),
         json!({"hero":"chrono","name":"test","ability":5}),
+        json!({"hero":"chrono","name":"test","no_ability":true}),
         json!({"hero":"chrono;quit","name":"test"}),
     ] {
         assert_eq!(host.call("capture_ability", &bad)["isError"], true);
@@ -412,7 +419,7 @@ print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"
         "capture_ability",
         &json!({
             "hero":"haze","name":"second","mods":mods,"ability":3,"duration":4.5,
-            "pitch":-7,"yaw":20,"spawnDummy":true,"contactSheet":false,"turntable":true
+            "pitch":-7,"yaw":20,"spawnDummy":true,"contactSheet":false,"turntable":true,"noConfirm":true
         }),
     );
     let result = &second["structuredContent"];
@@ -425,4 +432,72 @@ print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"
         json!(root.join("staging/second/capture.mp4"))
     );
     assert!(result["contactSheet"].is_null());
+    let orbit = host.call(
+        "capture_ability",
+        &json!({
+            "hero":"haze","name":"orbit","turntable":true,"noAbility":true,"studio":"gray"
+        }),
+    );
+    let output = &orbit["structuredContent"];
+    assert_eq!(output["studio"], "gray", "{orbit}");
+    assert_eq!(output.get("ability"), Some(&Value::Null));
+}
+
+#[test]
+fn capture_timeout_leaves_server_responsive() {
+    let home = tempfile::tempdir().unwrap();
+    let mut host = Host::start(home.path());
+    std::fs::write(
+        home.path().join("fake_capture.py"),
+        "import time, sys\nsys.stderr.write('x' * 200000)\ntime.sleep(15)\n",
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let result = host.call("capture_ability", &json!({"hero":"chrono","name":"hung"}));
+    assert_eq!(result["isError"], true);
+    assert!(
+        result.to_string().contains("timed out after 1s"),
+        "{result}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert!(host.request("tools/list", &json!({}))["tools"].is_array());
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_timeout_covers_inherited_output_pipes() {
+    let home = tempfile::tempdir().unwrap();
+    let mut host = Host::start(home.path());
+    std::fs::write(
+        home.path().join("fake_capture.py"),
+        "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])\n",
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let result = host.call(
+        "capture_ability",
+        &json!({"hero":"chrono","name":"inherited"}),
+    );
+    assert!(
+        result.to_string().contains("timed out after 1s"),
+        "{result}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+fn check_capture_schema(tools: &Value) {
+    let schema = &tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "capture_ability")
+        .unwrap()["inputSchema"];
+    assert_eq!(
+        schema["$defs"]["StudioPreset"]["enum"],
+        json!(["gray", "dark"]),
+        "{schema}"
+    );
+    for field in ["noAbility", "noConfirm"] {
+        assert!(schema["properties"][field].is_object());
+    }
 }

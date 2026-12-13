@@ -19,6 +19,10 @@ pub struct SdkConfig {
     pub retail_game_dir: Option<PathBuf>,
     pub log_path: Option<PathBuf>,
     pub skip_stamp_check: Option<bool>,
+    #[serde(default)]
+    pub cohort: Option<String>,
+    #[serde(default)]
+    pub config_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +34,222 @@ pub struct ResolvedSdkConfig {
     pub retail_game_dir: PathBuf,
     pub log_path: Option<PathBuf>,
     pub skip_stamp_check: bool,
+}
+
+#[derive(Debug, Default)]
+struct FileCohort {
+    root: Option<PathBuf>,
+    proton: Option<PathBuf>,
+    steam_root: Option<PathBuf>,
+    compat_data_path: Option<PathBuf>,
+    retail_game_dir: Option<PathBuf>,
+    skip_stamp_check: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+struct SdkConfigFile {
+    default: Option<String>,
+    top: FileCohort,
+    cohorts: BTreeMap<String, FileCohort>,
+}
+
+fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if let (Some(rest), Some(home)) = (raw.strip_prefix("~/"), home) {
+        home.join(rest)
+    } else if raw == "~" {
+        home.map_or_else(|| PathBuf::from(raw), Path::to_path_buf)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Ok(inner.to_owned());
+    }
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => bail!("unterminated escape in sdk.toml string"),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    bail!("expected quoted string in sdk.toml, got {raw}")
+}
+
+fn apply_cohort_key(
+    target: &mut FileCohort,
+    key: &str,
+    val: &str,
+    home: Option<&Path>,
+) -> Result<()> {
+    match key {
+        "root" => target.root = Some(expand_tilde(&parse_toml_string(val)?, home)),
+        "proton" => target.proton = Some(expand_tilde(&parse_toml_string(val)?, home)),
+        "steam_root" => target.steam_root = Some(expand_tilde(&parse_toml_string(val)?, home)),
+        "compat_data_path" | "proton_prefix" => {
+            target.compat_data_path = Some(expand_tilde(&parse_toml_string(val)?, home));
+        }
+        "retail_game_dir" => {
+            target.retail_game_dir = Some(expand_tilde(&parse_toml_string(val)?, home));
+        }
+        "skip_stamp_check" => match val.trim() {
+            "true" => target.skip_stamp_check = Some(true),
+            "false" => target.skip_stamp_check = Some(false),
+            other => bail!("invalid boolean for skip_stamp_check in sdk.toml: {other}"),
+        },
+        other => bail!("unknown key '{other}' in sdk.toml"),
+    }
+    Ok(())
+}
+
+fn parse_sdk_toml(text: &str, home: Option<&Path>) -> Result<SdkConfigFile> {
+    let mut parsed = SdkConfigFile::default();
+    let mut current: Option<String> = None;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let section = section.trim();
+            let name = section
+                .strip_prefix("cohorts.")
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .with_context(|| {
+                    format!(
+                        "unsupported sdk.toml section [{section}] on line {}",
+                        idx + 1
+                    )
+                })?;
+            parsed.cohorts.entry(name.to_owned()).or_default();
+            current = Some(name.to_owned());
+            continue;
+        }
+        let (key, val) = line
+            .split_once('=')
+            .with_context(|| format!("expected key = value in sdk.toml on line {}", idx + 1))?;
+        let key = key.trim();
+        if current.is_none() && key == "default" {
+            parsed.default = Some(parse_toml_string(val)?);
+        } else if let Some(name) = &current {
+            let cohort = parsed.cohorts.entry(name.clone()).or_default();
+            apply_cohort_key(cohort, key, val, home)?;
+        } else {
+            apply_cohort_key(&mut parsed.top, key, val, home)?;
+        }
+    }
+    Ok(parsed)
+}
+
+fn load_cohort_defaults(
+    config: &SdkConfig,
+    env: &impl Fn(&str) -> Option<OsString>,
+    home: Option<&Path>,
+) -> Result<FileCohort> {
+    let explicit_path = config.config_path.clone().or_else(|| {
+        env("VPKMERGE_SDK_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let path = if let Some(path) = explicit_path.as_ref() {
+        ensure!(
+            path.is_file(),
+            "SDK config file missing: {}",
+            path.display()
+        );
+        Some(path.clone())
+    } else {
+        let default_path = env("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(".config")))
+            .map(|dir| dir.join("vpkmerge/sdk.toml"));
+        default_path.filter(|p| p.is_file())
+    };
+    let explicit_cohort = config.cohort.clone().or_else(|| {
+        env("VPKMERGE_SDK_COHORT")
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty())
+    });
+    let Some(path) = path else {
+        ensure!(
+            explicit_cohort.is_none(),
+            "cohort '{}' requested, but no sdk.toml config file was found",
+            explicit_cohort.as_deref().unwrap_or_default()
+        );
+        return Ok(FileCohort::default());
+    };
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("read SDK config {}", path.display()))?;
+    let file = parse_sdk_toml(&text, home)
+        .with_context(|| format!("parse SDK config {}", path.display()))?;
+    let selected = explicit_cohort.as_deref().or(file.default.as_deref());
+    let chosen = if let Some(name) = selected {
+        let cohort = file.cohorts.get(name).with_context(|| {
+            let names: Vec<_> = file.cohorts.keys().cloned().collect();
+            format!(
+                "unknown SDK cohort '{name}' in {} (available: {})",
+                path.display(),
+                if names.is_empty() {
+                    "none".into()
+                } else {
+                    names.join(", ")
+                }
+            )
+        })?;
+        FileCohort {
+            root: cohort.root.clone().or(file.top.root),
+            proton: cohort.proton.clone().or(file.top.proton),
+            steam_root: cohort.steam_root.clone().or(file.top.steam_root),
+            compat_data_path: cohort
+                .compat_data_path
+                .clone()
+                .or(file.top.compat_data_path),
+            retail_game_dir: cohort.retail_game_dir.clone().or(file.top.retail_game_dir),
+            skip_stamp_check: cohort.skip_stamp_check.or(file.top.skip_stamp_check),
+        }
+    } else {
+        file.top
+    };
+    Ok(chosen)
 }
 
 impl SdkConfig {
@@ -47,23 +267,34 @@ impl SdkConfig {
                 .map(PathBuf::from)
         };
         let home = value("HOME").or_else(|| value("USERPROFILE"));
+        let file = load_cohort_defaults(self, &env, home.as_deref())?;
         let steam_root = self
             .steam_root
             .clone()
             .or_else(|| value("STEAM_ROOT"))
+            .or(file.steam_root)
             .or_else(|| home.as_ref().map(|p| p.join(".local/share/Steam")))
             .context("set STEAM_ROOT or provide a home directory")?;
         let proton = self
             .proton
             .clone()
             .or_else(|| value("PROTON"))
+            .or(file.proton)
             .unwrap_or_else(|| steam_root.join("steamapps/common/Proton - Experimental/proton"));
         let retail = self
             .retail_game_dir
             .clone()
             .or_else(|| value("DEADLOCK_GAME_DIR"))
+            .or(file.retail_game_dir)
             .unwrap_or_else(|| {
-                PathBuf::from("/mnt/storage/SteamLibrary/steamapps/common/Deadlock/game")
+                let storage_default =
+                    PathBuf::from("/mnt/storage/SteamLibrary/steamapps/common/Deadlock/game");
+                let steam_default = steam_root.join("steamapps/common/Deadlock/game");
+                if !storage_default.is_dir() && steam_default.is_dir() {
+                    steam_default
+                } else {
+                    storage_default
+                }
             });
         Ok(ResolvedSdkConfig {
             root: absolute(
@@ -72,6 +303,7 @@ impl SdkConfig {
                     .clone()
                     .or_else(|| value("CSDK_ROOT"))
                     .or_else(|| value("CSDK_NATIVE_ROOT"))
+                    .or(file.root)
                     .unwrap_or_else(|| PathBuf::from("/mnt/storage/csdk-native")),
             )?,
             proton: absolute(&proton)?,
@@ -82,6 +314,7 @@ impl SdkConfig {
                     .clone()
                     .or_else(|| value("RC_COMPAT_DATA_PATH"))
                     .or_else(|| value("STEAM_COMPAT_DATA_PATH"))
+                    .or(file.compat_data_path)
                     .unwrap_or_else(|| PathBuf::from("/tmp/proton-csdk-rc")),
             )?,
             retail_game_dir: normalize_retail(&absolute(&retail)?),
@@ -93,7 +326,9 @@ impl SdkConfig {
                 .transpose()?,
             skip_stamp_check: self
                 .skip_stamp_check
-                .unwrap_or_else(|| env("CSDK_SKIP_STAMP_CHECK").is_some_and(|v| v == "1")),
+                .or_else(|| env("CSDK_SKIP_STAMP_CHECK").map(|v| v == "1"))
+                .or(file.skip_stamp_check)
+                .unwrap_or(false),
         })
     }
 }
@@ -131,6 +366,7 @@ fn normalize_retail(path: &Path) -> PathBuf {
 #[serde(rename_all = "snake_case")]
 pub enum SdkLayout {
     Native,
+    Csdk13,
     Csdk12,
     Missing,
     Unknown,
@@ -142,6 +378,7 @@ pub enum Freshness {
     Current,
     Stale,
     Unknown,
+    CommunityUnverified,
     LegacyUnverified,
     Bypassed,
 }
@@ -238,21 +475,29 @@ fn read_stamp(path: &Path) -> Option<StageStamp> {
     })
 }
 
-pub fn inspect(config: &ResolvedSdkConfig) -> Result<SdkStatus> {
-    let native = config.root.join("game/bin/win64/resourcecompiler.exe");
-    let legacy = config
-        .root
-        .join("game/bin_tools/win64/resourcecompiler.exe");
-    let (layout, compiler) = if native.is_file() {
+fn detect_layout(root: &Path, has_stamp: bool) -> (SdkLayout, Option<PathBuf>) {
+    let native = root.join("game/bin/win64/resourcecompiler.exe");
+    let legacy = root.join("game/bin_tools/win64/resourcecompiler.exe");
+    let csdk13_marker = root.join("csdkcfg.exe").is_file()
+        || root
+            .join("game/citadel/readonly_tools_asset_info.binOFF")
+            .is_file();
+    if native.is_file() && !has_stamp && csdk13_marker {
+        (SdkLayout::Csdk13, Some(native))
+    } else if native.is_file() {
         (SdkLayout::Native, Some(native))
     } else if legacy.is_file() {
         (SdkLayout::Csdk12, Some(legacy))
-    } else if config.root.exists() {
+    } else if root.exists() {
         (SdkLayout::Unknown, None)
     } else {
         (SdkLayout::Missing, None)
-    };
+    }
+}
+
+pub fn inspect(config: &ResolvedSdkConfig) -> Result<SdkStatus> {
     let stamp = read_stamp(&config.root.join(".stage-stamp"));
+    let (layout, compiler) = detect_layout(&config.root, stamp.is_some());
     let stage_build = stamp.as_ref().map_or_else(
         || {
             build(
@@ -277,6 +522,7 @@ pub fn inspect(config: &ResolvedSdkConfig) -> Result<SdkStatus> {
             ));
             Freshness::LegacyUnverified
         }
+        SdkLayout::Csdk13 => check_csdk13(config, &stage_build, &retail_build, &mut diagnostics)?,
         SdkLayout::Native if config.skip_stamp_check => {
             diagnostics.push(diagnostic(
                 DiagnosticLevel::Warning,
@@ -296,7 +542,7 @@ pub fn inspect(config: &ResolvedSdkConfig) -> Result<SdkStatus> {
     if compiler.is_none() {
         diagnostics.push(diagnostic(
             DiagnosticLevel::Error,
-            "resourcecompiler.exe missing in both supported SDK layouts",
+            "resourcecompiler.exe missing in all supported SDK layouts",
         ));
     }
     let proton_present = config.proton.is_file();
@@ -315,13 +561,14 @@ pub fn inspect(config: &ResolvedSdkConfig) -> Result<SdkStatus> {
     Ok(SdkStatus {
         config: config.clone(),
         layout,
-        profile: if layout == SdkLayout::Csdk12 {
-            Some("legacy".into())
-        } else {
-            stamp
+        profile: match layout {
+            SdkLayout::Csdk12 => Some("legacy".into()),
+            SdkLayout::Csdk13 => Some("csdk13".into()),
+            SdkLayout::Native => stamp
                 .as_ref()
                 .and_then(|s| s.profile.clone())
-                .or_else(|| (layout == SdkLayout::Native).then(|| "retail".into()))
+                .or_else(|| Some("retail".into())),
+            SdkLayout::Missing | SdkLayout::Unknown => None,
         },
         compiler,
         proton_present,
@@ -334,6 +581,55 @@ pub fn inspect(config: &ResolvedSdkConfig) -> Result<SdkStatus> {
             .any(|d| d.level == DiagnosticLevel::Error),
         diagnostics,
     })
+}
+
+fn check_csdk13(
+    config: &ResolvedSdkConfig,
+    stage: &BuildVersion,
+    retail: &BuildVersion,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Freshness> {
+    let asset_info = config
+        .root
+        .join("game/citadel/readonly_tools_asset_info.bin");
+    if !fs::symlink_metadata(&asset_info).is_ok_and(|m| m.is_file()) {
+        diagnostics.push(diagnostic(
+            DiagnosticLevel::Error,
+            "CSDK13 is missing enabled game/citadel/readonly_tools_asset_info.bin; run prepare_csdk13.py",
+        ));
+    }
+    let citadel_dir = config.root.join("game/citadel");
+    let pak_dir = citadel_dir.join("pak01_dir.vpk");
+    if !pak_dir.is_file() {
+        diagnostics.push(diagnostic(
+            DiagnosticLevel::Error,
+            "CSDK13 is missing retail game/citadel/pak01_dir.vpk; run prepare_csdk13.py",
+        ));
+    }
+    let mut dangling = false;
+    for subdir in ["game/citadel", "game/core"] {
+        for path in pak_paths(&config.root.join(subdir))? {
+            if fs::symlink_metadata(&path)?.file_type().is_symlink() && !path.is_file() {
+                dangling = true;
+                diagnostics.push(diagnostic(
+                    DiagnosticLevel::Error,
+                    format!("dangling pak link: {}", path.display()),
+                ));
+            }
+        }
+    }
+    if dangling {
+        return Ok(Freshness::Stale);
+    }
+    let detail = match (&stage.client_version, &retail.client_version) {
+        (Some(s), Some(r)) if s != r => format!(
+            "CSDK13 is a standalone community cohort (stage build {s} vs retail {r}); runtime compatibility is unverified"
+        ),
+        _ => "CSDK13 is a standalone community cohort; runtime compatibility is unverified"
+            .to_owned(),
+    };
+    diagnostics.push(diagnostic(DiagnosticLevel::Warning, detail));
+    Ok(Freshness::CommunityUnverified)
 }
 
 fn check_freshness(
@@ -658,6 +954,187 @@ fn prepare_compile(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub stage: PathBuf,
+    pub retail_game_dir: PathBuf,
+    pub linked: Vec<PathBuf>,
+    pub pruned: Vec<PathBuf>,
+    pub preserved: usize,
+    pub asset_info_enabled: bool,
+    pub status: SdkStatus,
+}
+
+pub fn sync(config: &SdkConfig) -> Result<SyncReport> {
+    sync_resolved(&config.resolve()?)
+}
+
+fn is_sync_vpk(name: &str) -> bool {
+    (name.starts_with("pak01_") || name.starts_with("shaders_"))
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("vpk"))
+}
+
+fn sync_vpk_subdir(
+    stage_dir: &Path,
+    retail_dir: &Path,
+    linked: &mut Vec<PathBuf>,
+    pruned: &mut Vec<PathBuf>,
+    preserved: &mut usize,
+) -> Result<()> {
+    let mut existing = fs::read_dir(stage_dir)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    existing.sort();
+    for path in existing {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_sync_vpk)
+            && fs::symlink_metadata(&path)?.file_type().is_symlink()
+            && !path.is_file()
+        {
+            fs::remove_file(&path)?;
+            pruned.push(path);
+        }
+    }
+    let mut sources = fs::read_dir(retail_dir)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_sync_vpk)
+        })
+        .collect::<Vec<_>>();
+    sources.sort();
+    for source in sources {
+        let name = source.file_name().context("retail vpk filename")?;
+        let dest = stage_dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() {
+                ensure!(
+                    fs::canonicalize(&dest)? == fs::canonicalize(&source)?,
+                    "conflicting asset symlink: {}",
+                    dest.display()
+                );
+            } else {
+                *preserved += 1;
+            }
+            continue;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&source, &dest)
+            .with_context(|| format!("symlink {} -> {}", dest.display(), source.display()))?;
+        #[cfg(not(unix))]
+        bail!("sdk sync symlinking is only supported on Unix");
+        linked.push(dest);
+    }
+    Ok(())
+}
+
+pub fn sync_resolved(config: &ResolvedSdkConfig) -> Result<SyncReport> {
+    let stamp_exists = config.root.join(".stage-stamp").exists();
+    let (layout, _) = detect_layout(&config.root, stamp_exists);
+    match layout {
+        SdkLayout::Csdk13 => {}
+        SdkLayout::Native => {
+            bail!("native SDK stages are synced via tools/csdk-native/stage.sh, not sdk sync")
+        }
+        other => bail!("sdk sync only supports CSDK13 stages (detected {other:?})"),
+    }
+    let stage = fs::canonicalize(&config.root)
+        .with_context(|| format!("CSDK13 stage missing: {}", config.root.display()))?;
+    let retail = fs::canonicalize(&config.retail_game_dir).with_context(|| {
+        format!(
+            "retail Deadlock game directory missing: {}",
+            config.retail_game_dir.display()
+        )
+    })?;
+    ensure!(
+        stage != retail && !stage.starts_with(&retail) && !retail.starts_with(&stage),
+        "stage and retail game directories must be separate"
+    );
+    ensure!(
+        !fs::symlink_metadata(stage.join("game"))?
+            .file_type()
+            .is_symlink(),
+        "stage game directory must not be a symlink"
+    );
+    let original = stage.join("game/citadel/readonly_tools_asset_info.binOFF");
+    let enabled = stage.join("game/citadel/readonly_tools_asset_info.bin");
+    ensure!(
+        fs::symlink_metadata(&original).is_ok_and(|m| m.is_file()),
+        "stage lacks original readonly_tools_asset_info.binOFF"
+    );
+    let asset_info_enabled = if let Ok(meta) = fs::symlink_metadata(&enabled) {
+        ensure!(
+            meta.is_file(),
+            "enabled readonly_tools_asset_info.bin must be a regular file, not a symlink"
+        );
+        ensure!(
+            fs::read(&enabled)? == fs::read(&original)?,
+            "enabled readonly_tools_asset_info.bin differs from readonly_tools_asset_info.binOFF"
+        );
+        false
+    } else {
+        fs::copy(&original, &enabled)?;
+        true
+    };
+    let mut linked = Vec::new();
+    let mut pruned = Vec::new();
+    let mut preserved = 0usize;
+    for subdir in ["citadel", "core"] {
+        let stage_dir = stage.join("game").join(subdir);
+        let retail_dir = retail.join(subdir);
+        ensure!(
+            fs::symlink_metadata(&stage_dir).is_ok_and(|m| m.is_dir()) && retail_dir.is_dir(),
+            "missing or symlinked stage game/{subdir}, or missing retail {subdir}"
+        );
+        sync_vpk_subdir(
+            &stage_dir,
+            &retail_dir,
+            &mut linked,
+            &mut pruned,
+            &mut preserved,
+        )?;
+    }
+    let status = inspect(config)?;
+    Ok(SyncReport {
+        stage,
+        retail_game_dir: retail,
+        linked,
+        pruned,
+        preserved,
+        asset_info_enabled,
+        status,
+    })
+}
+
+fn lock_compat_prefix(compat_data_path: &Path) -> Result<fs::File> {
+    fs::create_dir_all(compat_data_path)?;
+    let lock_path = compat_data_path.join(".vpkmerge-rc.lock");
+    ensure!(
+        !fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()),
+        "prefix lock path must not be a symlink: {}",
+        lock_path.display()
+    );
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open prefix lock {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("acquire exclusive prefix lock {}", lock_path.display()))?;
+    Ok(file)
+}
+
 pub fn compile_resolved(
     config: &ResolvedSdkConfig,
     request: &CompileRequest,
@@ -685,8 +1162,8 @@ pub fn compile_resolved(
         .collect::<Result<String>>()?;
     let exe = wine_path(compiler)?;
     let wine_log = wine_path(&log_path)?;
+    let _prefix_lock = lock_compat_prefix(&config.compat_data_path)?;
     let before = outputs.iter().map(|p| file_stat(p)).collect::<Vec<_>>();
-    fs::create_dir_all(&config.compat_data_path)?;
     let log_dir = log_path.parent().context("log parent")?;
     fs::create_dir_all(log_dir)?;
     if log_path.exists() {

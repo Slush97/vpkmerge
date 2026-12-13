@@ -123,7 +123,7 @@ fi
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(json(&output)["exit_code"], code);
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, Vec::<u8>::new());
     }
 }
 

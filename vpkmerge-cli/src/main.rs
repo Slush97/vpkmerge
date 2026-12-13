@@ -2131,12 +2131,20 @@ struct SdkCmd {
 enum SdkCommand {
     /// Resolve paths and check freshness without creating files.
     Status(SdkOptions),
+    /// Link current retail VPKs and enable asset info in an isolated CSDK13 stage.
+    Sync(SdkOptions),
     /// Compile Linux source paths already staged in an SDK addon.
     Rc(SdkRcCmd),
 }
 
 #[derive(Args)]
 struct SdkOptions {
+    /// Named cohort from ~/.config/vpkmerge/sdk.toml (also `VPKMERGE_SDK_COHORT`).
+    #[arg(long)]
+    cohort: Option<String>,
+    /// Override SDK config file path (also `VPKMERGE_SDK_CONFIG`).
+    #[arg(long)]
+    sdk_config: Option<PathBuf>,
     #[arg(long, alias = "root")]
     csdk_root: Option<PathBuf>,
     #[arg(long)]
@@ -2165,6 +2173,8 @@ impl SdkOptions {
             retail_game_dir: self.retail_game_dir.clone(),
             log_path: self.log.clone(),
             skip_stamp_check: self.skip_stamp_check.then_some(true),
+            cohort: self.cohort.clone(),
+            config_path: self.sdk_config.clone(),
         }
     }
 }
@@ -2185,6 +2195,28 @@ struct SdkRcCmd {
     /// Remove expected outputs before compiling (also `RC_CLEAN=1`).
     #[arg(long)]
     clean: bool,
+}
+
+fn run_sdk_sync(options: &SdkOptions) -> Result<i32> {
+    let report = vpkmerge_core::sdk::sync(&options.config())?;
+    if options.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Synced CSDK13 {} against {}: {} linked, {} pruned, {} preserved (asset_info_enabled: {}, ready: {})",
+            report.stage.display(),
+            report.retail_game_dir.display(),
+            report.linked.len(),
+            report.pruned.len(),
+            report.preserved,
+            report.asset_info_enabled,
+            report.status.ready
+        );
+        for diagnostic in &report.status.diagnostics {
+            eprintln!("{:?}: {}", diagnostic.level, diagnostic.message);
+        }
+    }
+    Ok(i32::from(!report.status.ready))
 }
 
 fn run_sdk(args: &SdkCmd) -> Result<()> {
@@ -2211,6 +2243,7 @@ fn run_sdk(args: &SdkCmd) -> Result<()> {
                 Ok(0)
             })(),
         ),
+        SdkCommand::Sync(options) => (options.json, run_sdk_sync(options)),
         SdkCommand::Rc(args) => (
             args.options.json,
             (|| {

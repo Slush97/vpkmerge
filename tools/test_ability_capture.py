@@ -244,6 +244,16 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in client.send_cmd.call_args_list],
                          ["setang 14.0 12.0 0", "+in_ability1", "-in_ability1"])
 
+    def test_spawn_dummy_uses_deadlock_commands(self):
+        client = Mock()
+        capture.spawn_dummy(client)
+        self.assertEqual([call.args[0] for call in client.send_cmd.call_args_list], [
+            "citadel_bot_brain_disable_movement 1",
+            "citadel_bot_brain_disable_attacks 1",
+            "citadel_create_unit hero_targetdummy enemy",
+        ])
+        client.drain.assert_called_once_with(1.0)
+
     def test_cli_and_json(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(capture, "capture", side_effect=lambda args: print("running")) as run, \

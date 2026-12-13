@@ -378,6 +378,13 @@ def main(argv=None):
                               fps=args.fps), default=str))
 
 
+def spawn_dummy(client):
+    client.send_cmd("citadel_bot_brain_disable_movement 1")
+    client.send_cmd("citadel_bot_brain_disable_attacks 1")
+    client.send_cmd("citadel_create_unit hero_targetdummy enemy")
+    client.drain(1.0)
+
+
 def set_camera(client, distance, lateral, height, fov):
     client.send_cmd("citadel_camera_overrides_enabled 1")
     for key, value in (("x_offset", -distance), ("y_offset", lateral),
@@ -548,10 +555,7 @@ def capture(args):
                 set_camera(client, 205, -88, 96, 78)
             client.send_cmd(f"setang {args.pitch} {args.yaw} 0")
             if args.spawn_dummy:
-                client.send_cmd("bot_add")
-                client.drain(1.0)
-                client.send_cmd("bot_stop 1")
-                client.send_cmd("bot_place")
+                spawn_dummy(client)
             for extra in args.extra_cmd:
                 client.send_cmd(extra)
             client.drain(1.0)

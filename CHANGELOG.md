@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.30.2
+
+Smaller GLB exports for materials whose alt texture never draws, and no more unfixable sound findings on prop and effect models. The compatibility fix was contributed by @oldreceipt (#95).
+
+### CLI (`vpkmerge` 0.30.2)
+
+- GLB exports embed `g_tAltColor_Reveal` only when `g_flAltTextureAmount` has a static value above zero or an expression that decompiles. An expression that fails to decompile leaves viewers on the static amount, so the texture never drew: Nurse Harrow's cloak, hair, upper and lower added about 3.4 MB to her GLB for nothing (#93).
+- Fix: `compatibility check` reported models whose game copy has no game data (the soul container, the urn, ability effect meshes) as unsupported with "Unknown model metadata format". The sound repair now skips a model whose game metadata is empty, since the game binds no sounds on it (#95).
+
 ## v0.30.1
 
 Skins that store a root file under an empty directory name open again, and model exports carry the alt colour reveal texture so Grimoire can draw Violet's inked brush. Contributed by @oldreceipt (#91).

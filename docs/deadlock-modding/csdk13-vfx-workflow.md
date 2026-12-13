@@ -1,0 +1,80 @@
+# CSDK 13 workflow for Deadlock model particles
+
+## Configure a separate SDK stage
+
+Point a cohort in `~/.config/vpkmerge/sdk.toml` at your unpacked CSDK 13
+root (containing both `content` and `game`). Adapt these example paths.
+
+```toml
+default = "csdk13"
+
+[cohorts.csdk13]
+root = "~/sdk/Reduced_CSDK_13"
+steam_root = "~/.local/share/Steam"
+retail_game_dir = "~/.local/share/Steam/steamapps/common/Deadlock/game"
+proton = "~/.local/share/Steam/steamapps/common/Proton - Experimental/proton"
+compat_data_path = "~/.cache/vpkmerge/rc-csdk13"
+```
+
+Run `vpkmerge sdk status` (MCP `sdk_status`). Check the resolved paths,
+layout and diagnostics. `VPKMERGE_SDK_COHORT` selects a named cohort and
+environment path overrides can change the effective configuration.
+After a Steam patch, run `vpkmerge sdk sync` (MCP `sdk_sync`) to refresh
+retail VPK links, then check status again. Sync applies only to CSDK 13.
+Community build compatibility still needs an in-engine check.
+
+Use a dedicated Proton prefix for compilation. Compiles sharing a prefix
+serialize on `.vpkmerge-rc.lock`. Keep capture and the Steam client on
+separate prefixes. With MCP `compile_assets`, give each run a fresh name,
+an absolute sourceTree and relative sources. Save dependencies under that
+tree. The temporary SDK addons disappear after compilation. Check the staged
+compiler.log and report.json, then use `inspect_mod` on the packed VPK.
+
+## Avoid a cloth compiler crash
+
+For `resourcecompiler.dll+0x113079`, check every `ClothProxyMeshFile`
+block in the source `.vmdl`. **Each block must have its own explicit,
+nonempty `name = "cape_proxy"` field.** Give each mesh a descriptive name.
+Naming only the parent element leaves the child unnamed.
+
+## Keep an upright model readable inside a VFX dome
+
+These starting values come from Paradox's Pulse Grenade. Walk the child
+systems to find the model renderer and its initializers before tuning.
+
+- **Wrong material.** Vanilla `m_hOverrideMaterial` takes precedence over
+  the model's custom `.vmat`. Remove the override or replace it with the
+  intended material before adjusting the shader.
+- **Flipping or tumbling.** Narrow random roll (`m_nOutputField = 4`,
+  often 0–360°) to a slight cant. Neutralize the [180, 0, 0] flip in
+  `C_INIT_RemapTransformOrientationToRotations`. Use yaw spin to keep an
+  architectural model upright.
+- **Screen-door stipple.** On `pbr.vfx` models, an early drop in the
+  `.vpcf` alpha spline (`m_nOutputField = 7`) can cause visible dithering.
+  Keep `y = 1.0` through peak visibility and dissolve near the end.
+- **Buried base.** A ground effect resting at `z = 0` can clip the bottom
+  of the mesh. Try `Z_LIFT` around 2.2–2.4 model units and check the pivot.
+- **Blown highlights.** Try `g_flSelfIllumScale1` around 1.4–1.6. Judge
+  bloom with the additive dome active at full brightness.
+
+## Verify headlessly
+
+With gamescope, PipeWire, GStreamer NVENC, Proton Experimental and FFmpeg
+(including ffprobe) available, call MCP `capture_ability` with a new run name.
+
+```json
+{"hero":"chrono","ability":1,"name":"pulse-v2","mods":["/absolute/pulse_dir.vpk"],"contactSheet":true}
+```
+
+Or use the CLI from a writable output directory.
+
+```sh
+deadlock-capture-ability --hero chrono --ability 1 --mod /absolute/pulse_dir.vpk \
+  --out-mp4 pulse.mp4 --out-gif pulse.gif --contact-sheet pulse.png --json
+```
+
+Repeat `--mod` to mount dependencies. For targeted abilities try
+`--spawn-dummy` (MCP `spawnDummy`) and verify placement in the clip.
+Capture runs sharing a stage queue on `.capture.lock`. Compare against a
+vanilla run with the same camera angles. Check the six frames for landing,
+peak opacity and fade, then watch the MP4 for transient flips or flicker.

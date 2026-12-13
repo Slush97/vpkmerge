@@ -82,10 +82,21 @@ impl Engine {
         let sdk = vpkmerge_core::sdk::status(&config)?;
         let next_call = if sdk.ready {
             "compile_assets({sourceTree: ABSOLUTE_DIRECTORY, sources: [RELATIVE_SOURCE], name: NEW_NAME})"
+        } else if sdk.layout == vpkmerge_core::sdk::SdkLayout::Csdk13 {
+            "Check the selected ~/.config/vpkmerge/sdk.toml cohort. For stale or missing retail links call sdk_sync, then sdk_status."
         } else {
-            "Correct CSDK_ROOT, PROTON and RC_COMPAT_DATA_PATH in the server environment, restage stale native SDKs, then call sdk_status and compile_assets({sourceTree: ABSOLUTE_DIRECTORY, sources: [RELATIVE_SOURCE], name: NEW_NAME})"
+            "Check the selected ~/.config/vpkmerge/sdk.toml cohort and server overrides. Restage stale native SDKs with stage.sh, then call sdk_status."
         }.to_owned();
         Ok(SdkStatus { sdk, next_call })
+    }
+
+    pub fn sdk_sync(&self) -> Result<SdkSync> {
+        let mut config = self.config.sdk.clone();
+        config.skip_stamp_check = Some(false);
+        Ok(SdkSync {
+            report: vpkmerge_core::sdk::sync(&config)?,
+            next_call: "sdk_status".into(),
+        })
     }
 
     pub fn compile_assets(&self, p: &CompileAssetsParams) -> Result<CompiledAssets> {
@@ -97,13 +108,7 @@ impl Engine {
 
     fn compile_assets_inner(&self, p: &CompileAssetsParams) -> Result<CompiledAssets> {
         use vpkmerge_core::sdk;
-        ensure!(
-            !p.name.is_empty()
-                && p.name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-            "invalid staging name"
-        );
+        validate_run_name(&p.name)?;
         ensure!(!p.sources.is_empty(), "sources must not be empty");
         let source = PathBuf::from(&p.source_tree);
         safe_directory_path(&source)?;
@@ -178,8 +183,8 @@ impl Engine {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::create_dir(&run)?;
-        std::fs::create_dir(&content)?;
-        std::fs::create_dir(&game)?;
+        let _content_guard = TemporaryAddon::create(&content)?;
+        let _game_guard = TemporaryAddon::create(&game)?;
         for relative in files {
             let destination = content.join(&relative);
             std::fs::create_dir_all(destination.parent().context("source parent missing")?)?;
@@ -196,6 +201,45 @@ impl Engine {
         )
         .with_context(|| format!("compiler run retained at {}", run.display()))?;
         pack_compiled_assets(report, &game, &run)
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkSync {
+    #[schemars(with = "serde_json::Value")]
+    pub report: vpkmerge_core::sdk::SyncReport,
+    pub next_call: String,
+}
+
+fn validate_run_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "invalid staging name"
+    );
+    Ok(())
+}
+
+struct TemporaryAddon<'a>(&'a Path);
+
+impl<'a> TemporaryAddon<'a> {
+    fn create(path: &'a Path) -> Result<Self> {
+        std::fs::create_dir(path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TemporaryAddon<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(self.0) {
+            eprintln!(
+                "Could not remove temporary addon {}: {error}",
+                self.0.display()
+            );
+        }
     }
 }
 
@@ -2304,6 +2348,170 @@ impl Engine {
     }
 }
 
+// ---------------------------------------------------------------- capture_ability
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureAbilityParams {
+    /// Hero display name or internal codename (e.g. chrono).
+    pub hero: String,
+    /// Ability slot 1 through 4, default 1.
+    #[schemars(range(min = 1, max = 4))]
+    pub ability: Option<u8>,
+    /// Unused staging name containing ASCII letters, digits, underscores or hyphens.
+    pub name: String,
+    /// Absolute paths to VPKs in mount order.
+    pub mods: Option<Vec<PathBuf>>,
+    /// Seconds after casting, default 6.
+    pub duration: Option<f32>,
+    /// Downward camera angle in degrees.
+    pub pitch: Option<f32>,
+    /// Horizontal camera angle in degrees.
+    pub yaw: Option<f32>,
+    /// Generate a six-frame PNG, default true.
+    #[serde(alias = "contact_sheet")]
+    pub contact_sheet: Option<bool>,
+    /// Try placing a bot at the crosshair before casting, default false.
+    #[serde(alias = "spawn_dummy")]
+    pub spawn_dummy: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedAbility {
+    pub mp4: PathBuf,
+    pub gif: PathBuf,
+    #[serde(alias = "contact_sheet")]
+    pub contact_sheet: Option<PathBuf>,
+    pub hero: String,
+    pub ability: u8,
+    pub mods: Vec<PathBuf>,
+    pub duration: f32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    #[serde(skip_deserializing)]
+    pub next_call: String,
+}
+
+impl Engine {
+    fn capture_command(&self) -> Result<std::process::Command> {
+        let script = &self.config.capture_script;
+        let mut cmd = if script.extension().is_some_and(|ext| ext == "py") {
+            let mut python = std::process::Command::new("python3");
+            python.arg(script);
+            python
+        } else {
+            std::process::Command::new(script)
+        };
+        safe_directory_path(&self.config.staging)?;
+        if let Ok(pak) = self.config.pak() {
+            let retail = pak
+                .parent()
+                .and_then(Path::parent)
+                .context("invalid game pak path")?
+                .canonicalize()?;
+            ensure!(
+                !self.config.staging.starts_with(&retail),
+                "staging must be outside retail"
+            );
+            cmd.arg("--retail").arg(retail);
+        }
+        Ok(cmd)
+    }
+
+    pub fn capture_ability(&self, p: &CaptureAbilityParams) -> Result<CapturedAbility> {
+        validate_run_name(&p.name)?;
+        let ability = p.ability.unwrap_or(1);
+        let duration = p.duration.unwrap_or(6.0);
+        ensure!((1..=4).contains(&ability), "ability must be 1..4");
+        ensure!(duration.is_finite() && duration > 0.0, "invalid duration");
+        let hero = p.hero.strip_prefix("hero_").unwrap_or(&p.hero);
+        let hero = if self.config.pak().is_ok() {
+            self.roster()?.resolve(hero)?.info.codename.clone()
+        } else {
+            hero.to_owned()
+        };
+        ensure!(
+            !hero.is_empty() && hero.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid hero codename"
+        );
+        let staging = &self.config.staging;
+        let mut cmd = self.capture_command()?;
+        let run = staging.join(&p.name);
+        let mp4 = run.join("capture.mp4");
+        let gif = run.join("capture.gif");
+        let sheet = p
+            .contact_sheet
+            .unwrap_or(true)
+            .then(|| run.join("contact.png"));
+        cmd.arg("--json")
+            .arg("--hero")
+            .arg(hero)
+            .arg("--ability")
+            .arg(ability.to_string())
+            .arg("--duration")
+            .arg(duration.to_string())
+            .arg("--out-mp4")
+            .arg(&mp4)
+            .arg("--out-gif")
+            .arg(&gif);
+        for path in p.mods.iter().flatten() {
+            safe_directory_path(path)?;
+            ensure!(
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("vpk")),
+                "expected a VPK file: {}",
+                path.display()
+            );
+            cmd.arg("--mod").arg(path);
+        }
+        for (key, angle) in [("--pitch", p.pitch), ("--yaw", p.yaw)] {
+            if let Some(angle) = angle {
+                ensure!(angle.is_finite(), "invalid {key}");
+                cmd.arg(key).arg(angle.to_string());
+            }
+        }
+        if let Some(path) = &sheet {
+            cmd.arg("--contact-sheet").arg(path);
+        }
+        if p.spawn_dummy.unwrap_or(false) {
+            cmd.arg("--spawn-dummy");
+        }
+        std::fs::create_dir_all(staging)?;
+        std::fs::create_dir(&run)
+            .with_context(|| format!("need a new staging directory: {}", run.display()))?;
+        let output = cmd
+            .output()
+            .context("launch capture helper (set VPKMERGE_CAPTURE_SCRIPT)")?;
+        ensure!(
+            output.status.success(),
+            "capture failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut captured: CapturedAbility =
+            serde_json::from_slice(&output.stdout).context("invalid capture JSON")?;
+        ensure!(
+            captured.mp4 == mp4 && captured.gif == gif && captured.contact_sheet == sheet,
+            "unexpected capture output paths"
+        );
+        for path in [&mp4, &gif].into_iter().chain(sheet.as_ref()) {
+            safe_directory_path(path)?;
+            ensure!(
+                path.is_file() && path.metadata()?.len() > 0,
+                "missing or empty capture: {}",
+                path.display()
+            );
+        }
+        captured.next_call =
+            "Review the clip, then use capture_ability with a new name to compare changes.".into();
+        Ok(captured)
+    }
+}
+
 // ---------------------------------------------------------------- preview_hero
 
 /// Each preview is tens of megabytes of textures, so only the newest few stay.
@@ -2638,6 +2846,7 @@ done
 while IFS= read -r source; do
     source=${source%$'\r'}; source=${source#Z:}; source=${source//\\//}
     out=${source/\/content\//\/game\/}_c
+    test -f "${source%/panorama/*}/dependency.txt"
     mkdir -p "${out%/*}"
     printf 'compiled' > "$out"
 done < "$list"
@@ -2705,16 +2914,17 @@ printf '1 compiled, 0 failed\n' > "$log"
         params.name = "second".into();
         let second = engine.compile_assets(&params).unwrap();
         assert_ne!(first.report.compiled_paths, second.report.compiled_paths);
-        let addons = fs::read_dir(root.join("sdk/content/citadel_addons")).unwrap();
-        for addon in addons {
-            assert_eq!(
-                fs::read(addon.unwrap().path().join("dependency.txt")).unwrap(),
-                b"dependency"
-            );
-        }
+        let assert_clean = || {
+            for tree in ["content", "game"] {
+                let dir = root.join("sdk").join(tree).join("citadel_addons");
+                assert!(fs::read_dir(dir).unwrap().next().is_none());
+            }
+        };
+        assert_clean();
         put(&root.join("launcher.fail"), "fail");
         params.name = "failure".into();
         failure(&engine, &params, "current failure");
+        assert_clean();
         assert!(!root.join("staging/failure/assets_dir.vpk").exists());
         assert!(root.join("staging/failure/report.json").is_file());
         assert_eq!(fs::read(&first.vpk).unwrap(), original);
@@ -2765,6 +2975,32 @@ printf '1 compiled, 0 failed\n' > "$log"
             value[field] = serde_json::json!("redirect");
             assert!(serde_json::from_value::<CompileAssetsParams>(value).is_err());
         }
+    }
+
+    #[test]
+    fn stale_csdk13_guides_sync_and_refreshes_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (engine, _) = fixture(root);
+        put(
+            &root.join("sdk/game/bin/win64/resourcecompiler.exe"),
+            "fake",
+        );
+        put(
+            &root.join("sdk/game/citadel/readonly_tools_asset_info.binOFF"),
+            "info",
+        );
+        put(&root.join("retail/game/citadel/pak01_dir.vpk"), "fake");
+        fs::create_dir_all(root.join("sdk/game/core")).unwrap();
+        fs::create_dir_all(root.join("retail/game/core")).unwrap();
+        let stale = root.join("sdk/game/citadel/pak01_001.vpk");
+        symlink(root.join("removed"), &stale).unwrap();
+        let status = engine.sdk_status().unwrap();
+        assert!(status.next_call.contains("sdk.toml") && status.next_call.contains("sdk_sync"));
+        let sync = engine.sdk_sync().unwrap();
+        assert_eq!(sync.report.pruned, [stale]);
+        assert_eq!(sync.report.linked.len(), 1);
+        assert!(sync.report.status.ready);
     }
 
     #[test]

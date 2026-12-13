@@ -9,14 +9,15 @@ use rmcp::{tool, tool_handler, tool_router, Json, ServerHandler};
 
 use crate::config::Config;
 use crate::tools::{
-    BrowseSoundsParams, BrowseTexturesParams, CompileAssetsParams, CompiledAssets, DocSearch,
-    Engine, GameStatus, GrimoireHandoff, HeroAnimationClip, HeroAnimations, HeroAnimationsParams,
-    HeroList, HeroPreview, HeroSoundSwap, HeroTextureList, InspectModParams,
-    ListHeroTexturesParams, ListHeroesParams, LouderParams, LouderSound, MapTextureRegionsParams,
-    MergeModsParams, MergedMod, ModInspection, OpenInGrimoireParams, PreviewAnimationParams,
-    PreviewHeroParams, ReadDocParams, RecolorVfxParams, ReplaceTexturesParams, SdkStatus,
-    SearchDocsParams, SoundClipSwap, SoundList, SwapHeroSoundParams, SwapSoundClipParams,
-    TextureList, TextureMod, TextureRegions, VfxRecolor,
+    BrowseSoundsParams, BrowseTexturesParams, CaptureAbilityParams, CapturedAbility,
+    CompileAssetsParams, CompiledAssets, DocSearch, Engine, GameStatus, GrimoireHandoff,
+    HeroAnimationClip, HeroAnimations, HeroAnimationsParams, HeroList, HeroPreview, HeroSoundSwap,
+    HeroTextureList, InspectModParams, ListHeroTexturesParams, ListHeroesParams, LouderParams,
+    LouderSound, MapTextureRegionsParams, MergeModsParams, MergedMod, ModInspection,
+    OpenInGrimoireParams, PreviewAnimationParams, PreviewHeroParams, ReadDocParams,
+    RecolorVfxParams, ReplaceTexturesParams, SdkStatus, SdkSync, SearchDocsParams, SoundClipSwap,
+    SoundList, SwapHeroSoundParams, SwapSoundClipParams, TextureList, TextureMod, TextureRegions,
+    VfxRecolor,
 };
 
 const INSTRUCTIONS: &str = "\
@@ -27,7 +28,7 @@ Workflow:
 For authored assets, call sdk_status first, then compile_assets with sourceTree, relative \
 sources and an unused name. It copies sources into fresh configured SDK addon directories \
 and retains logs, reports and the VPK in staging. Call inspect_mod with the returned vpk. \
-Configure CSDK_ROOT, PROTON and RC_COMPAT_DATA_PATH on the server; stale stages need restaging.
+Configure cohorts in ~/.config/vpkmerge/sdk.toml. Use sdk_sync for stale CSDK 13 stages.
 1. Discover first, never guess names. list_heroes translates hero names. browse_sounds, \
 browse_textures and list_hero_textures return the exact `event` and `path` values the build \
 tools need.
@@ -90,6 +91,14 @@ impl Server {
     )]
     async fn sdk_status(&self) -> Result<Json<SdkStatus>, String> {
         self.run(Engine::sdk_status).await.map(Json)
+    }
+
+    #[tool(
+        description = "Refresh the configured CSDK 13 stage after a Steam update. Links retail packs and prunes obsolete links. Check sdk_status first.",
+        annotations(destructive_hint = true, open_world_hint = false)
+    )]
+    async fn sdk_sync(&self) -> Result<Json<SdkSync>, String> {
+        self.run(Engine::sdk_sync).await.map(Json)
     }
 
     #[tool(
@@ -336,6 +345,17 @@ impl Server {
     )]
     async fn read_doc(&self, Parameters(p): Parameters<ReadDocParams>) -> Result<String, String> {
         self.run(move |e| e.read_doc(&p)).await
+    }
+
+    #[tool(
+        description = "Launch headless Deadlock in an isolated Linux capture stage, cast an ability with optional VPKs and save MP4, GIF and optional 3x2 contact sheet. Requires Proton, gamescope, PipeWire, GStreamer NVENC and FFmpeg.",
+        annotations(destructive_hint = false, open_world_hint = false)
+    )]
+    async fn capture_ability(
+        &self,
+        Parameters(p): Parameters<CaptureAbilityParams>,
+    ) -> Result<Json<CapturedAbility>, String> {
+        self.run(move |e| e.capture_ability(&p)).await.map(Json)
     }
 
     #[tool(

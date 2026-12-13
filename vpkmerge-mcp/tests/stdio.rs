@@ -31,6 +31,7 @@ impl Host {
             .env("PROTON", home.join("missing-proton"))
             .env("STEAM_ROOT", home.join("steam"))
             .env("RC_COMPAT_DATA_PATH", home.join("prefix"))
+            .env("VPKMERGE_CAPTURE_SCRIPT", home.join("fake_capture.py"))
             .env("HOME", home)
             .env("VPKMERGE_STAGING_DIR", home.join("staging"))
             .stdin(Stdio::piped())
@@ -117,6 +118,7 @@ fn serves_tools_docs_and_recoverable_errors() {
         [
             "browse_sounds",
             "browse_textures",
+            "capture_ability",
             "compile_assets",
             "game_status",
             "inspect_mod",
@@ -133,6 +135,7 @@ fn serves_tools_docs_and_recoverable_errors() {
             "recolor_hero_vfx",
             "replace_textures",
             "sdk_status",
+            "sdk_sync",
             "search_docs",
             "swap_hero_sound",
             "swap_sound_clip",
@@ -151,10 +154,13 @@ fn serves_tools_docs_and_recoverable_errors() {
                 assert!(tool["inputSchema"]["properties"][field]["description"].is_string());
             }
         }
-        // Hosts ask the user before tools that do not rule these out. Every tool
-        // here is local, and the ones that write only add files.
+        // Sync may prune obsolete SDK links. Other tools leave existing outputs intact.
         let hints = &tool["annotations"];
         assert_eq!(hints["openWorldHint"], false, "{}", tool["name"]);
+        if tool["name"] == "sdk_sync" {
+            assert_eq!(hints["destructiveHint"], true);
+            continue;
+        }
         assert!(
             hints["readOnlyHint"] == true || hints["destructiveHint"] == false,
             "{}",
@@ -343,4 +349,79 @@ printf '2 compiled, 0 failed\n' > "$log"
             b"preserved"
         );
     }
+}
+
+#[test]
+fn capture_uses_configured_helper_and_fresh_staging_paths() {
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let mut host = Host::start(root);
+    let mods = [root.join("one.vpk"), root.join("two_dir.vpk")];
+    for path in &mods {
+        fs::write(path, "mock").unwrap();
+    }
+    fs::write(
+        root.join("fake_capture.py"),
+        r#"
+import json, pathlib, sys
+args = sys.argv[1:]
+def value(flag):
+    return args[args.index(flag)+1]
+assert "--json" in args
+mp4, gif = value("--out-mp4"), value("--out-gif")
+sheet = value("--contact-sheet") if "--contact-sheet" in args else None
+mods = [args[i+1] for i, arg in enumerate(args) if arg == "--mod"]
+if mods:
+    assert value("--pitch") == "-7" and value("--yaw") == "20"
+    assert "--spawn-dummy" in args and sheet is None
+else:
+    assert "--spawn-dummy" not in args and sheet
+for path in [mp4, gif, sheet]:
+    if path:
+        pathlib.Path(path).write_bytes(b"mock")
+print(json.dumps(dict(mp4=mp4, gif=gif, contact_sheet=sheet, hero=value("--hero"),
+    ability=int(value("--ability")), mods=mods, duration=float(value("--duration")),
+    width=1280, height=720, fps=60)))
+"#,
+    )
+    .unwrap();
+    for bad in [
+        json!({"hero":"chrono","name":"../outside"}),
+        json!({"hero":"chrono","name":"test","mods":["relative.vpk"]}),
+        json!({"hero":"chrono","name":"test","ability":5}),
+        json!({"hero":"chrono;quit","name":"test"}),
+    ] {
+        assert_eq!(host.call("capture_ability", &bad)["isError"], true);
+    }
+    assert!(!root.join("staging").exists());
+    let args = json!({"hero":"chrono","name":"test"});
+    let first = host.call("capture_ability", &args);
+    let result = &first["structuredContent"];
+    assert_eq!(result["ability"], 1, "{first}");
+    assert_eq!(result["duration"], 6.0);
+    assert_eq!(
+        result["contactSheet"],
+        json!(root.join("staging/test/contact.png"))
+    );
+    assert_eq!(result["gif"], json!(root.join("staging/test/capture.gif")));
+    assert!(result["nextCall"].is_string());
+    assert_eq!(host.call("capture_ability", &args)["isError"], true);
+    let second = host.call(
+        "capture_ability",
+        &json!({
+            "hero":"haze","name":"second","mods":mods,"ability":3,"duration":4.5,
+            "pitch":-7,"yaw":20,"spawnDummy":true,"contactSheet":false
+        }),
+    );
+    let result = &second["structuredContent"];
+    assert_eq!(result["mods"], json!(mods), "{second}");
+    assert_eq!(result["ability"], 3);
+    assert_eq!(result["duration"], 4.5);
+    assert_eq!(result["hero"], "haze");
+    assert_eq!(
+        result["mp4"],
+        json!(root.join("staging/second/capture.mp4"))
+    );
+    assert!(result["contactSheet"].is_null());
 }

@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Capture an in-engine Deadlock hero ability clip to MP4 and GIF (100% headless).
 
-Mounts an optional mod VPK into an isolated symlinked retail Deadlock stage,
+Mounts optional mod VPKs into an isolated symlinked retail Deadlock stage,
 boots a local map inside headless gamescope, attaches GStreamer (pipewiresrc +
 NVENC) to gamescope's PipeWire video stream, drives hero selection, camera,
 and ability casting over VConsole2, then produces crisp MP4 and GIF outputs.
 """
 import argparse
+import contextlib
+import fcntl
+import glob
+import json
+import math
 import os
 import re
 import shutil
@@ -18,11 +23,50 @@ import sys
 import time
 from pathlib import Path
 
-RETAIL_DEFAULT = Path("/home/esoc/.local/share/Steam/steamapps/common/Deadlock/game")
-STAGE_DEFAULT = Path("/mnt/storage/deadlock-capture/game")
-PREFIX_DEFAULT = Path("/mnt/storage/proton-deadlock-capture")
-PROTON_DEFAULT = Path("/home/esoc/.local/share/Steam/steamapps/common/Proton - Experimental/proton")
-STEAM_DEFAULT = Path("/home/esoc/.local/share/Steam")
+
+def steam_root():
+    if root := os.getenv("STEAM_ROOT"):
+        return Path(root).expanduser()
+    local = Path.home() / ".local/share/Steam"
+    legacy = Path.home() / ".steam/steam"
+    return legacy if not local.is_dir() and legacy.is_dir() else local
+
+
+def steam_app(steam, relative):
+    libraries = [steam]
+    manifest = steam / "steamapps/libraryfolders.vdf"
+    if manifest.is_file():
+        libraries.extend(Path(path) for path in re.findall(
+            r'"path"\s+"([^"]+)"', manifest.read_text(errors="replace")))
+    paths = [lib / "steamapps/common" / relative for lib in libraries]
+    return next((path for path in paths if path.exists()), paths[0])
+
+
+def capture_paths(storage=Path("/mnt/storage")):
+    cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "vpkmerge/deadlock-capture"
+
+    def choose(key, preferred, fallback):
+        if override := os.getenv(key):
+            return Path(override).expanduser()
+        if storage.is_dir():
+            for parent in (preferred, *preferred.parents):
+                if parent.exists():
+                    if parent.is_dir() and os.access(parent, os.W_OK | os.X_OK):
+                        return preferred
+                    break
+        return cache / fallback
+
+    return (choose("DEADLOCK_CAPTURE_STAGE", storage / "deadlock-capture/game", "game"),
+            choose("DEADLOCK_CAPTURE_PREFIX", storage / "proton-deadlock-capture", "prefix"))
+
+
+@contextlib.contextmanager
+def capture_lock(stage):
+    stage.mkdir(parents=True, exist_ok=True)
+    with (stage / ".capture.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
 
 VCON_HEADER = struct.Struct(">4sHIH")
 VCON_VERSION = 0xD4
@@ -69,10 +113,15 @@ class VConsoleClient:
             pass
 
 
-def stage_capture_tree(retail: Path, stage: Path, mod_vpk: Path | None):
+def validate_stage(retail, stage):
+    if stage == retail or retail in stage.parents or stage in retail.parents:
+        raise ValueError("Retail and stage directories must be separate")
+
+
+def stage_capture_tree(retail: Path, stage: Path, mods: list[Path]):
     retail = retail.resolve(strict=True)
     stage = stage.resolve()
-    assert stage != retail and retail not in stage.parents
+    validate_stage(retail, stage)
 
     stage.mkdir(parents=True, exist_ok=True)
     for item in retail.iterdir():
@@ -157,14 +206,15 @@ def stage_capture_tree(retail: Path, stage: Path, mod_vpk: Path | None):
             dst_core.unlink()
         shutil.copyfile(retail / "core/gameinfo.gi", dst_core)
 
-    if mod_vpk:
+    for index, mod_vpk in enumerate(mods, 1):
+        pak = f"pak{index:02d}"
         mod = mod_vpk.resolve(strict=True)
-        shutil.copyfile(mod, cap_mod / "pak01_dir.vpk")
+        shutil.copyfile(mod, cap_mod / f"{pak}_dir.vpk")
         stem = mod.name[: -len("_dir.vpk")] if mod.name.endswith("_dir.vpk") else None
         if stem:
-            for chunk in sorted(mod.parent.glob(f"{stem}_[0-9][0-9][0-9].vpk")):
+            for chunk in sorted(mod.parent.glob(f"{glob.escape(stem)}_[0-9][0-9][0-9].vpk")):
                 suffix = chunk.name[len(stem) :]
-                (cap_mod / f"pak01{suffix}").symlink_to(chunk)
+                (cap_mod / f"{pak}{suffix}").symlink_to(chunk)
 
 
 def find_gamescope_pw_node(launch_log: Path) -> int | None:
@@ -174,7 +224,6 @@ def find_gamescope_pw_node(launch_log: Path) -> int | None:
             return int(m.group(1))
     try:
         out = subprocess.check_output(["pw-dump"], text=True, timeout=3)
-        import json
         for obj in json.loads(out):
             if obj.get("type") == "PipeWire:Interface:Node":
                 props = obj.get("info", {}).get("props", {})
@@ -226,11 +275,25 @@ def finalize_outputs(raw_mp4: Path, out_mp4: Path, out_gif: Path | None, gif_wid
         )
 
 
-def main():
+def contact_sheet(mp4, output):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    duration = float(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "csv=p=0", str(mp4)], text=True))
+    filters = f"fps={6 / duration:.12f},scale=480:-2,tile=3x2:padding=3:margin=3"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(mp4),
+                    "-vf", filters, "-frames:v", "1", str(output)], check=True)
+
+
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--hero", required=True, help="Hero name (e.g. chrono, hero_chrono, haze)")
     ap.add_argument("--ability", type=int, default=1, choices=(1, 2, 3, 4), help="Ability slot 1..4")
-    ap.add_argument("--mod-vpk", type=Path, help="Mod *_dir.vpk to mount cleanly in isolated capture stage")
+    ap.add_argument("--mod", "--mod-vpk", dest="mods", type=Path, action="append",
+                    default=[], help="Mount a single-file or *_dir.vpk mod (repeatable)")
+    ap.add_argument("--contact-sheet", type=Path, help="Write a 3x2 PNG of keyframes")
+    ap.add_argument("--spawn-dummy", action="store_true", help="Try to place a bot at the crosshair")
+    ap.add_argument("--json", action="store_true", help="Print only result JSON to stdout")
     ap.add_argument("--out-mp4", required=True, type=Path, help="Output MP4 path")
     ap.add_argument("--out-gif", type=Path, help="Optional output GIF path")
     ap.add_argument("--width", type=int, default=1280)
@@ -246,15 +309,37 @@ def main():
     ap.add_argument("--keep-hud", action="store_true")
     ap.add_argument("--extra-cmd", action="append", default=[])
     ap.add_argument("--port", type=int, default=29010)
-    ap.add_argument("--stage", type=Path, default=STAGE_DEFAULT)
-    ap.add_argument("--retail", type=Path, default=RETAIL_DEFAULT)
-    ap.add_argument("--prefix", type=Path, default=PREFIX_DEFAULT)
-    ap.add_argument("--proton", type=Path, default=PROTON_DEFAULT)
-    ap.add_argument("--steam", type=Path, default=STEAM_DEFAULT)
-    args = ap.parse_args()
+    for flag in ("stage", "retail", "prefix", "proton", "steam"):
+        ap.add_argument("--" + flag, type=Path)
+    args = ap.parse_args(argv)
+    if not math.isfinite(args.duration) or args.duration <= 0:
+        ap.error("duration must be finite and positive")
+    stage, prefix = capture_paths()
+    args.stage = (args.stage or stage).resolve()
+    args.prefix = (args.prefix or prefix).resolve()
+    args.steam = (args.steam or steam_root()).resolve()
+    args.retail = args.retail or steam_app(args.steam, "Deadlock/game")
+    args.proton = (args.proton or steam_app(args.steam, "Proton - Experimental/proton")).resolve()
+    return args
 
+
+def main(argv=None):
+    args = parse_args(argv)
+    validate_stage(args.retail.resolve(), args.stage)
+    with capture_lock(args.stage), contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+        capture(args)
+        if args.contact_sheet:
+            contact_sheet(args.out_mp4, args.contact_sheet)
+    if args.json:
+        print(json.dumps(dict(mp4=args.out_mp4, gif=args.out_gif, contact_sheet=args.contact_sheet,
+                              hero=args.hero, ability=args.ability, mods=args.mods,
+                              duration=args.duration, width=args.width, height=args.height,
+                              fps=args.fps), default=str))
+
+
+def capture(args):
     hero = args.hero if args.hero.startswith("hero_") else f"hero_{args.hero}"
-    stage_capture_tree(args.retail, args.stage, args.mod_vpk)
+    stage_capture_tree(args.retail, args.stage, args.mods)
     args.prefix.mkdir(parents=True, exist_ok=True)
 
     log_path = args.stage.parent / "capture_engine.log"
@@ -341,6 +426,11 @@ def main():
             if not args.keep_hud:
                 client.send_cmd("citadel_hud_visible 0")
             client.send_cmd(f"setang {args.pitch} {args.yaw} 0")
+            if args.spawn_dummy:
+                client.send_cmd("bot_add")
+                client.drain(1.0)
+                client.send_cmd("bot_stop 1")
+                client.send_cmd("bot_place")
             for extra in args.extra_cmd:
                 client.send_cmd(extra)
             client.drain(1.0)
@@ -395,7 +485,7 @@ def main():
             if wineserver.is_file() and (args.prefix / "pfx").is_dir():
                 wenv = env.copy()
                 wenv["WINEPREFIX"] = str(args.prefix / "pfx")
-                subprocess.run([str(wineserver), "-k"], env=wenv, timeout=10, check=False)
+                subprocess.run([str(wineserver), "-k"], env=wenv, stdout=subprocess.DEVNULL, timeout=10, check=False)
 
     if not raw_mp4.is_file() or raw_mp4.stat().st_size < 10_000:
         raise RuntimeError(f"PipeWire capture produced empty/missing {raw_mp4}")

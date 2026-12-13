@@ -16,6 +16,7 @@ pub struct Config {
     pub staging: PathBuf,
     /// Extra markdown directories for the docs tools (`VPKMERGE_DOCS_DIRS`).
     pub docs_dirs: Vec<PathBuf>,
+    pub capture_script: PathBuf,
     /// SDK paths are server configuration, never caller-selected write roots.
     pub sdk: vpkmerge_core::sdk::SdkConfig,
 }
@@ -25,6 +26,7 @@ impl Config {
     pub fn from_env() -> Self {
         Self {
             pak: discover_pak(),
+            capture_script: capture_script(),
             sdk: vpkmerge_core::sdk::SdkConfig::default(),
             staging: env_path("VPKMERGE_STAGING_DIR").unwrap_or_else(default_staging),
             docs_dirs: std::env::var_os("VPKMERGE_DOCS_DIRS")
@@ -37,6 +39,7 @@ impl Config {
     #[must_use]
     pub fn new(pak: Option<PathBuf>, staging: PathBuf) -> Self {
         Self {
+            capture_script: "deadlock-capture-ability".into(),
             pak: pak.ok_or_else(|| NOT_FOUND.to_owned()),
             sdk: vpkmerge_core::sdk::SdkConfig::default(),
             staging,
@@ -69,6 +72,20 @@ fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+fn capture_script() -> PathBuf {
+    if let Some(path) = env_path("VPKMERGE_CAPTURE_SCRIPT") {
+        return path;
+    }
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("tools/ability_capture.py")));
+    sibling
+        .into_iter()
+        .chain([Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/ability_capture.py")])
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| "deadlock-capture-ability".into())
 }
 
 fn discover_pak() -> std::result::Result<PathBuf, String> {

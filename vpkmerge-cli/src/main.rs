@@ -2135,6 +2135,8 @@ enum SdkCommand {
     Sync(SdkOptions),
     /// Compile Linux source paths already staged in an SDK addon.
     Rc(SdkRcCmd),
+    /// Stage a source tree, compile its resources, and pack compiled assets into a VPK.
+    Build(SdkBuildCmd),
 }
 
 #[derive(Args)]
@@ -2145,7 +2147,7 @@ struct SdkOptions {
     /// Override SDK config file path (also `VPKMERGE_SDK_CONFIG`).
     #[arg(long)]
     sdk_config: Option<PathBuf>,
-    #[arg(long, alias = "root")]
+    #[arg(long, visible_alias = "root")]
     csdk_root: Option<PathBuf>,
     #[arg(long)]
     proton: Option<PathBuf>,
@@ -2197,6 +2199,51 @@ struct SdkRcCmd {
     clean: bool,
 }
 
+#[derive(Args)]
+struct SdkBuildCmd {
+    #[command(flatten)]
+    options: SdkOptions,
+    source_dir: PathBuf,
+    #[arg(long, value_name = "VPK_PATH")]
+    out: PathBuf,
+    /// Relative entry point (repeatable). Defaults to discovering resource sources.
+    #[arg(long, value_name = "REL_PATH")]
+    source: Vec<PathBuf>,
+    /// Fresh addon name (defaults to a unique build name).
+    #[arg(long, value_name = "NAME")]
+    addon: Option<String>,
+    /// Preserve both SDK addon directories, including on failure.
+    #[arg(long)]
+    keep_addon: bool,
+}
+
+fn run_sdk_build(args: &SdkBuildCmd) -> Result<i32> {
+    use vpkmerge_core::sdk;
+    let report = sdk::build_source_tree(
+        &args.options.config(),
+        &sdk::BuildRequest {
+            source_dir: args.source_dir.clone(),
+            out: args.out.clone(),
+            sources: args.source.clone(),
+            addon: args.addon.clone(),
+            keep_addon: args.keep_addon,
+        },
+    )?;
+    if args.options.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Packed {} compiled assets into {}",
+            report.compiled_count,
+            report.vpk.display()
+        );
+        if report.addon_kept {
+            println!("Kept SDK addon {}", report.addon_name);
+        }
+    }
+    Ok(0)
+}
+
 fn run_sdk_sync(options: &SdkOptions) -> Result<i32> {
     let report = vpkmerge_core::sdk::sync(&options.config())?;
     if options.json {
@@ -2244,6 +2291,7 @@ fn run_sdk(args: &SdkCmd) -> Result<()> {
             })(),
         ),
         SdkCommand::Sync(options) => (options.json, run_sdk_sync(options)),
+        SdkCommand::Build(args) => (args.options.json, run_sdk_build(args)),
         SdkCommand::Rc(args) => (
             args.options.json,
             (|| {

@@ -8,6 +8,8 @@ use std::process::{Command, Output};
 fn command(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vpkmerge"));
     for key in [
+        "VPKMERGE_SDK_CONFIG",
+        "VPKMERGE_SDK_COHORT",
         "CSDK_ROOT",
         "CSDK_NATIVE_ROOT",
         "PROTON",
@@ -172,4 +174,111 @@ fn filelist_cannot_be_used_as_the_log() {
         .unwrap()
         .contains("filelist"));
     assert_eq!(fs::read_to_string(list).unwrap(), "/unused/source.vxml\r\n");
+}
+
+#[test]
+fn build_json_discovery_selection_cleanup_and_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("sdk");
+    let bin = root.join("game/bin_tools/win64");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("resourcecompiler.exe"), "fake").unwrap();
+    let source = temp.path().join("source tree");
+    fs::create_dir_all(source.join("models")).unwrap();
+    for name in ["a.vmdl", "b.vmat", "c.vtex", "mesh.obj"] {
+        fs::write(source.join("models").join(name), name).unwrap();
+    }
+    let launcher = temp.path().join("fake launcher");
+    fs::write(
+        &launcher,
+        r#"#!/bin/bash
+set -eu
+while (($#)); do
+    case "$1" in
+        -con_logfile) log=${2#Z:}; log=${log//\\//}; shift 2;;
+        -filelist) list=${2#Z:}; list=${list//\\//}; shift 2;;
+        *) shift;;
+    esac
+done
+count=0
+while IFS= read -r src; do
+    src=${src%$'\r'}; src=${src#Z:}; src=${src//\\//}
+    test -f "${src%/*}/mesh.obj"
+    out=${src/\/content\//\/game\/}_c
+    mkdir -p "${out%/*}"
+    cp "$src" "$out"
+    count=$((count+1))
+done < "$list"
+printf '%d compiled, %d failed\n' "$count" "$FAILED" > "$log"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = |name: &str, failed: &str, args: &[&str]| {
+        command(temp.path())
+            .args(["sdk", "build"])
+            .arg(&source)
+            .args(["--addon", name, "--root"])
+            .arg(&root)
+            .arg("--proton")
+            .arg(&launcher)
+            .arg("--proton-prefix")
+            .arg(temp.path().join("prefix"))
+            .arg("--out")
+            .arg(temp.path().join(format!("{name}.vpk")))
+            .args(args)
+            .env("FAILED", failed)
+            .output()
+            .unwrap()
+    };
+
+    let all = run("auto_dir", "0", &["--json"]);
+    assert!(all.status.success(), "{all:?}");
+    let report = json(&all);
+    assert_eq!(report["compiled_count"], 3);
+    assert_eq!(report["compile_report"]["exit_code"], 0);
+    assert_eq!(report["addon_name"], "auto_dir");
+    assert_eq!(report["addon_kept"], false);
+    assert_eq!(report["packed_files"][0], "models/a.vmdl_c");
+    assert_eq!(
+        vpkmerge_core::inspect(temp.path().join("auto_dir.vpk"))
+            .unwrap()
+            .file_count,
+        3
+    );
+
+    let selected = run(
+        "selected",
+        "0",
+        &[
+            "--source",
+            "models/a.vmdl",
+            "--source",
+            "models/b.vmat",
+            "--keep-addon",
+        ],
+    );
+    assert!(selected.status.success(), "{selected:?}");
+    assert!(String::from_utf8_lossy(&selected.stdout).contains("Packed 2"));
+    let vpk = temp.path().join("selected.vpk");
+    assert_eq!(vpkmerge_core::inspect(&vpk).unwrap().file_count, 2);
+    assert_eq!(
+        vpkmerge_core::read_vpk_entry(&vpk, "models/b.vmat_c").unwrap(),
+        b"b.vmat"
+    );
+
+    let failed = run("failed", "1", &["--json"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(json(&failed)["error"]
+        .as_str()
+        .unwrap()
+        .contains("resourcecompiler failed"));
+    assert!(!temp.path().join("failed.vpk").exists());
+    for side in ["content", "game"] {
+        let addons = root.join(side).join("citadel_addons");
+        assert!(!addons.join("auto_dir").exists());
+        assert!(!addons.join("failed").exists());
+        assert!(addons.join("selected").is_dir());
+    }
 }

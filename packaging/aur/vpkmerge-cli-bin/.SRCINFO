@@ -1,6 +1,6 @@
 pkgbase = vpkmerge-cli-bin
 	pkgdesc = Combine multiple Valve Pak (.vpk) mods into one (Deadlock modding; CLI, prebuilt)
-	pkgver = 0.30.1
+	pkgver = 0.30.2
 	pkgrel = 1
 	url = https://github.com/Slush97/vpkmerge
 	arch = x86_64
@@ -8,9 +8,9 @@ pkgbase = vpkmerge-cli-bin
 	depends = gcc-libs
 	provides = vpkmerge-cli
 	conflicts = vpkmerge-cli
-	source = vpkmerge-cli-0.30.1::https://github.com/Slush97/vpkmerge/releases/download/v0.30.1/vpkmerge-linux-x86_64
-	source = LICENSE-0.30.1::https://github.com/Slush97/vpkmerge/raw/v0.30.1/LICENSE
-	sha256sums = f0d1c5f4de19be3e91e940b2d959cea4b0a41cf9ebff0398c1be543cc0570c96
+	source = vpkmerge-cli-0.30.2::https://github.com/Slush97/vpkmerge/releases/download/v0.30.2/vpkmerge-linux-x86_64
+	source = LICENSE-0.30.2::https://github.com/Slush97/vpkmerge/raw/v0.30.2/LICENSE
+	sha256sums = 3177eeff829fa3bd7b9ff553b0e220044844bc36d049ee9b66b59b6e079d4bbc
 	sha256sums = 00b2f40961e16423ce60d95c9087bde5bc5a2ed7d078312a56c54f0452863d19
 
 pkgname = vpkmerge-cli-bin

@@ -104,8 +104,7 @@ pub fn hero_textures(
             let compiled = compiled_resource_path(&m.material);
             let uv_params = read_entry(&vpks, &compiled)
                 .and_then(|bytes| morphic::material::parse(&bytes).ok())
-                .map(|mat| uv_params(&mat))
-                .unwrap_or_default();
+                .map_or_default(|mat| uv_params(&mat));
             let textures = m
                 .textures
                 .iter()

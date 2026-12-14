@@ -87,11 +87,7 @@ fn donor_matches_vrfs_decompile() {
         "/../tools/csdk-native/probes/capabilities/sources/particles/vanilla.vpcf"
     ))
     .expect("VRF reference source");
-    let body = |t: &str| {
-        t.split_once('\n')
-            .map(|(_, b)| b.to_string())
-            .unwrap_or_default()
-    };
+    let body = |t: &str| t.split_once('\n').map_or_default(|(_, b)| b.to_string());
     assert_eq!(body(&ours), body(&vrf));
     assert_eq!(parse(&ours).unwrap().format, parse(&vrf).unwrap().format);
 }

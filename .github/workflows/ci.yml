@@ -45,6 +45,9 @@ jobs:
       - name: test
         run: cargo test --workspace --lib --bins --tests
 
+      - name: python tools tests
+        run: python3 -m unittest tools.test_ability_capture tools.test_build_studios
+
   cross-os:
     name: Cross-OS sanity (${{ matrix.os }})
     strategy:

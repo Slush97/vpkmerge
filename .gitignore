@@ -43,3 +43,7 @@ docs/vpkmerge-repository-paper.pdf
 
 # Scratch perf dump (esox viewer report, regenerable)
 perf_report.txt
+
+# Python bytecode
+__pycache__/
+*.py[cod]

@@ -328,7 +328,7 @@ fn hero_textures_list_the_live_model_materials() {
         .find(|m| m.material.ends_with("/vindicta_head.vmat_c"))
         .expect("skin material");
     assert!(skin.vertex_color);
-    assert!(!listed.notes.is_empty());
+    assert_ne!(listed.notes, Vec::<String>::new());
 }
 
 #[test]

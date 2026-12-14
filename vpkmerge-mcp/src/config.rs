@@ -38,8 +38,7 @@ impl Config {
             sdk: vpkmerge_core::sdk::SdkConfig::default(),
             staging: env_path("VPKMERGE_STAGING_DIR").unwrap_or_else(default_staging),
             docs_dirs: std::env::var_os("VPKMERGE_DOCS_DIRS")
-                .map(|v| std::env::split_paths(&v).collect())
-                .unwrap_or_default(),
+                .map_or_default(|v| std::env::split_paths(&v).collect()),
         }
     }
 

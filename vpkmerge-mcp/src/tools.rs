@@ -2693,6 +2693,7 @@ impl Engine {
                 codename,
                 base.as_deref(),
                 &anim,
+                &vpkmerge_core::ModelVariant::default(),
                 vpkmerge_core::GlbOptions::default(),
                 &out,
             )?;

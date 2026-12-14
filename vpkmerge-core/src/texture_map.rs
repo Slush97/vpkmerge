@@ -104,8 +104,7 @@ pub fn hero_textures(
             let compiled = compiled_resource_path(&m.material);
             let uv_params = read_entry(&vpks, &compiled)
                 .and_then(|bytes| morphic::material::parse(&bytes).ok())
-                .map(|mat| uv_params(&mat))
-                .unwrap_or_default();
+                .map_or_default(|mat| uv_params(&mat));
             let textures = m
                 .textures
                 .iter()
@@ -253,7 +252,7 @@ pub fn texture_facts(bytes: &[u8]) -> Result<TextureFacts> {
     let rgba = rgba8(&morphic::crop_to_actual(&image, w, h));
     let mut lo = [u8::MAX; 4];
     let mut hi = [0u8; 4];
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         for c in 0..4 {
             lo[c] = lo[c].min(px[c]);
             hi[c] = hi[c].max(px[c]);

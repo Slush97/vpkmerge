@@ -60,6 +60,7 @@ const ALIASES: &[(&str, &[&str])] = &[
     ("astro", &["holliday"]),
     ("bookworm", &["paige"]),
     ("chrono", &["paradox"]),
+    ("deadpack", &["airheart"]),
     ("digger", &["krill"]),
     ("dynamo", &["sumo"]),
     ("fencer", &["apollo"]),
@@ -297,6 +298,21 @@ const REVIEWED: &[(&str, &str, &str)] = &[
         "baba",
         "models/heroes_wip/baba/materials/baba_glasses.vmat_c",
         "always-on lens glow on the live body model (60 triangles, additive, static tint, no expression): skin identity, and nothing in her abilities references it; her ability color constants are 82% purple or pink (504 of 617 over the 226 live particles) against its green-white",
+    ),
+    (
+        "artist",
+        "models/heroes_wip/artist/materials/artist_rolled_painting_color_png_",
+        "rolled painting prop (albedo + transmissive): the color is its artwork, 17% faintly tinted texels",
+    ),
+    (
+        "deadpack",
+        "models/heroes_wip/deadpack/materials/deadpack_missile_color_png_",
+        "missile paint (albedo + transmissive), 8% faintly tinted trim; its glow is the pinned deadpack_missile tint",
+    ),
+    (
+        "deadpack",
+        "models/heroes_wip/deadpack/materials/deadpack_weapon_color_png_f7ef9e26.vtex_c",
+        "his gun's paint, borrowed as the fuel globules' albedo; the globule color is the pinned deadpack_globules tint",
     ),
 ];
 
@@ -1258,7 +1274,7 @@ pub fn audit_heroes(
 ) -> Result<QaRun> {
     let roster_pak = base.unwrap_or(vpk.as_ref());
     let unpinned_selectable = crate::localization::build_hero_roster(roster_pak, None, "english")
-        .map(|roster| {
+        .map_or_default(|roster| {
             roster
                 .into_iter()
                 .filter(|h| h.selectable)
@@ -1269,8 +1285,7 @@ pub fn audit_heroes(
                 })
                 .map(|h| format!("{} ({})", h.codename, h.name))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let heroes = audit_pinned(vpk.as_ref(), base, codenames, probe_hue)?;
     Ok(QaRun {
         heroes,
@@ -1817,8 +1832,7 @@ fn audit_hero(
     let body_materials: BTreeSet<String> = hero
         .body_model
         .as_deref()
-        .map(|m| model_materials(vpks, m))
-        .unwrap_or_default();
+        .map_or_default(|m| model_materials(vpks, m));
     let skin_textures: BTreeSet<String> = body_materials
         .iter()
         .filter_map(|m| load_material(m))
@@ -2852,13 +2866,17 @@ fn decode_rgba(bytes: &[u8], info: &morphic::TextureInfo, mip: u8, stride: u32) 
     let keep = |i: usize| (i % width).is_multiple_of(stride) && (i / width).is_multiple_of(stride);
     let px = match &image.data {
         ImageData::Rgba8(p) => p
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(i, _)| keep(*i))
             .map(|(_, c)| [0, 1, 2, 3].map(|i| f32::from(c[i]) / 255.0))
             .collect(),
         ImageData::Rgba16F(p) => p
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(i, _)| keep(*i))
             .map(|(_, c)| [0, 1, 2, 3].map(|i| c[i].to_f32().clamp(0.0, 1.0)))
@@ -3752,7 +3770,7 @@ mod tests {
             ],
         );
         let names = vec!["bookworm".to_owned(), "paige".to_owned()];
-        assert!(index.foreign_owners("p/aoe.vpcf_c", &names).is_empty());
+        assert_eq!(index.foreign_owners("p/aoe.vpcf_c", &names), []);
         let cyl = index.foreign_owners("p/cyl.vpcf_c", &names);
         assert_eq!(cyl.len(), 1);
         assert_eq!(*cyl[0].0, fencer);

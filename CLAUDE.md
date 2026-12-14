@@ -12,7 +12,7 @@ Rust Cargo workspace:
 vpkmerge-core/        pure-Rust merge engine (lib, v0.6.0)
   src/lib.rs          public API: inspect / detect_conflicts / merge / split
 vpkmerge-cli/         CLI binary `vpkmerge` on top of core (v0.5.0)
-  sdk status|rc       shared SDK discovery, freshness checks and compilation
+  sdk status|sync|rc|build  modular SDK discovery, CSDK 13 sync, compilation and VPK build
 vpkmerge-mcp/         local MCP server `vpkmerge-mcp` on top of core (stdio, rmcp)
 gui/
   src/                Vue 3 + Vite + Tailwind 4 frontend
@@ -65,6 +65,12 @@ Merge strategy: extract winners to a tempdir, then `valve_pak::from_directory` a
 
 ## CLI
 
+`model export --include-outline-shells` opts into authored outline/jitter
+geometry, with versioned `morphic_shell` primitive extras. It defaults off.
+Materials retain their Source 2 parameters and mask bindings. The marker is
+not a request to apply an inverted-hull pass to every shell. A consumer must
+choose the material's supported draw path or hide it. See README.md.
+
 ```bash
 cargo build --release -p vpkmerge-cli   # → target/release/vpkmerge
 
@@ -80,16 +86,32 @@ vpkmerge <output_dir.vpk> <in1_dir.vpk> <in2_dir.vpk> [more...] [flags]
 
 Chunked inputs (`*_dir.vpk` + `*_000.vpk`, `*_001.vpk`, ...): pass only the `_dir.vpk`. Chunk files are read automatically when they sit alongside.
 
-SDK compilation uses `vpkmerge_core::sdk`; Python builders call the same CLI via
-`tools/sdk_compile.py`. Status is read-only:
+SDK compilation uses the modular `vpkmerge_core::sdk` crate (`config`, `inspect`,
+`sync`, `preflight`, `process`, `compile`, `build`); Python builders call the same
+CLI via `tools/sdk_compile.py`. Subcommands:
 
 ```bash
-vpkmerge sdk status --json
+vpkmerge sdk status [--cohort NAME] [--json]
+vpkmerge sdk sync [--cohort NAME] [--json]
 vpkmerge sdk rc my_addon /absolute/sdk/content/citadel_addons/my_addon/models/probe.vmdl --json
+vpkmerge sdk build SOURCE_DIR --out OUT_dir.vpk [--source REL_PATH...] [--addon NAME] [--keep-addon] [--json]
 ```
 
-Root precedence: `--csdk-root` > `CSDK_ROOT` > `CSDK_NATIVE_ROOT` >
-`/mnt/storage/csdk-native`. Native `game/bin/win64` and legacy
+- `status`: read-only discovery, layout/freshness check and Proton/RC readiness.
+- `sync`: refreshes an isolated CSDK 13 stage against retail (links current retail
+  VPKs, prunes obsolete links and enables asset info).
+- `rc` (core `sdk::compile`): compiles already-staged Linux source paths with
+  `resourcecompiler.exe` via Proton.
+- `build`: stages a regular-file source tree into a fresh addon, compiles selected
+  (or discovered) sources and packs fresh compiled outputs into `--out`.
+
+Named SDK cohorts live in `~/.config/vpkmerge/sdk.toml` (override path with
+`--sdk-config` / `VPKMERGE_SDK_CONFIG`) using `[cohorts.<name>]` sections and an
+optional top-level `default = "<name>"`, selected via `--cohort` /
+`VPKMERGE_SDK_COHORT`. Precedence for every setting is CLI flags > env vars >
+selected cohort / top-level `sdk.toml` > built-in defaults. Root env precedence:
+`--csdk-root` (`--root`) > `CSDK_ROOT` > `CSDK_NATIVE_ROOT` > `sdk.toml` >
+`/mnt/storage/csdk-native`. Native `game/bin/win64` (including CSDK 13) and legacy
 `game/bin_tools/win64` layouts are recognized; legacy is `legacy_unverified`.
 Panorama and soul builders share that default. Hero builders retain
 `~/csdk12/Reduced_CSDK_12` until retail DMX acceptance; explicit root overrides
@@ -97,8 +119,9 @@ also support particle experiments without changing the hero default. Host RC
 recompiled the preserved vanilla particle source with matching DATA/RERL payloads.
 The legacy particle relabel remains until its explicit-retail wrapper migration
 is verified; the decompiler labels the preserved source format `vrfunknown`.
-`--proton`, `--steam-root` and `--proton-prefix` override `PROTON`, `STEAM_ROOT`
-and prefix resolution (`RC_COMPAT_DATA_PATH` > `STEAM_COMPAT_DATA_PATH` >
+`--proton`, `--steam-root`, `--retail-game-dir` and `--proton-prefix` override
+`PROTON`, `STEAM_ROOT`, `DEADLOCK_GAME_DIR` and prefix resolution
+(`RC_COMPAT_DATA_PATH` > `STEAM_COMPAT_DATA_PATH` > `sdk.toml` >
 `/tmp/proton-csdk-rc`). Proton/Steam defaults are relative to the caller's home.
 
 Native stages check `.stage-stamp` against retail build/revision and pak links;
@@ -151,7 +174,7 @@ vpkmerge-mcp/src/
   server.rs    rmcp glue: tool names, model-facing descriptions, spawn_blocking
 ```
 
-21 tools. Read-only: `sdk_status`, `game_status`, `list_heroes`, `browse_sounds`, `browse_textures`,
+23 tools. Read-only: `sdk_status`, `game_status`, `list_heroes`, `browse_sounds`, `browse_textures`,
 `inspect_mod`, `search_docs`, `read_doc`, the painting pair `list_hero_textures` and
 `map_texture_regions` (see "Hero texture painting" below), and the preview trio: `preview_hero` (skinned,
 textured `.glb` opening in the menu pose, in `<staging>/.previews`, newest 5 kept),
@@ -160,9 +183,14 @@ newest 40 kept). Clips come from the model plus the loose `clips/*.vnmclip_c` be
 (`vpkmerge_core::model::{hero_preview_clips, export_hero_preview, export_hero_clip}`);
 additive clips are not listed. Build to staging: `swap_hero_sound`,
 `swap_sound_clip`, `make_sound_louder`, `replace_textures`, `recolor_hero_vfx`,
-`merge_mods`, `compile_assets`. Install: `open_in_grimoire` launches Grimoire (`GRIMOIRE_BIN`, PATH, or
-the platform install dir) with the VPK as an argument; Grimoire's import dialog does
-the rest after the user confirms.
+`merge_mods`, `compile_assets`. SDK maintenance: `sdk_sync` refreshes a CSDK 13
+stage's retail VPK links and prunes obsolete links (call `sdk_status` first).
+Headless capture: `capture_ability` runs headless Deadlock in an isolated Linux
+capture stage via `tools/ability_capture.py` (with optional `gray`/`dark` studio,
+turntable orbit and `hotload` session reuse) and writes MP4, GIF and an optional
+3x2 contact sheet under `<staging>/<new-name>/`. Install: `open_in_grimoire` launches
+Grimoire (`GRIMOIRE_BIN`, PATH, or the platform install dir) with the VPK as an
+argument; Grimoire's import dialog does the rest after the user confirms.
 
 - **Staging only.** Build tools write `<VPKMERGE_STAGING_DIR>/<slug>_dir.vpk` and
   return the path. Nothing writes to `citadel/addons`; installing goes through Grimoire.
@@ -279,14 +307,71 @@ exits non-zero if any mod failed to open. MCP: `inspect_mod` runs the check when
 the mod ships a `.vdata_c` (path lists cut at `limit`, `changed` as a count only).
 Live test: `tests/vdata_check_live.rs`, gated on `DEADLOCK_PAK`.
 
+## Stale model attachments (`attachments`)
+
+A Deadlock update re-framed every attachment parented to `root_motion` (camera pivots,
+`aim`, `root_aim`, `zipline`, `lean`, `far_01`, ...). On werewolf, `standing_pivot` went
+from offset `[0, 94, 0]` at angles `(-90, -90, 0)` to `[0, 0, 94]` at `(0, 0, 0)`. The
+skeleton's `root_motion` bind pose is unchanged; attachments on other bones are
+unchanged. A hero model swap compiled before that carries the old values in every mesh
+`MDAT` block and breaks the hero's camera.
+
+`AttachmentHealer::check(mod)` (in `attachment_heal.rs`) compares each `.vmdl_c` the
+mod ships with the game's model at the same path: `stale` when any attachment both
+sides parent to `root_motion` is rotated more than `STALE_DEGREES` (30) from the
+game's (the re-frame is 90 to 120 degrees), else `current`; `not-in-game`,
+`unaffected` (the game's model has no `root_motion` attachments: props, abilities),
+`undecodable`. `heal(mod, out)` copies the game's offsets and rotations onto every
+shared `root_motion` attachment of each stale model with `kv3::set_reals` (in place,
+MDAT rewrapped uncompressed, nothing re-encoded), then repacks through
+`embed_metadata` so every other entry is untouched. It writes nothing when no model is
+stale. It cannot add attachments the mod lacks, and a mod-only model with no
+same-path game model is skipped. `set_reals` writes each component at the width the
+mod stores it: the game's models use `FLOAT`, some community builds `DOUBLE`
+(After School Mina), and a tagless `DOUBLE_ZERO`/`DOUBLE_ONE` is flipped between the
+two. A tagless component that needs any other value fails the heal, naming the
+attachment: giving it stored bytes is a structural edit, and main has no lossless
+KV3 encoder to fall back on.
+
+CLI: `vpkmerge attachments check --base <pak01_dir.vpk> <MOD_dir.vpk>... [--json]`
+(same JSON shape and error contract as `vdata-check`) and
+`vpkmerge attachments heal --base <pak01_dir.vpk> <MOD_dir.vpk> --output <OUT_dir.vpk> [--json]`.
+Live test: `tests/attachment_heal_live.rs`, gated on `DEADLOCK_PAK`; set
+`ATTACHMENT_HEAL_MOD` to a real stale mod to also heal it and check that only its
+`root_motion` vectors changed.
+
+## Compatibility repairs (`compatibility`)
+
+`vpkmerge compatibility check --base <pak01_dir.vpk> [--json] <MOD_VPK>...` and
+`vpkmerge compatibility heal --base <pak01_dir.vpk> --output <NEW_VPK> [--json] <MOD_VPK>`
+detect and repair common post-update mod breaks (`vpkmerge_core::compatibility`):
+missing ability/hero `.vdata_c` fields, missing localization tokens, equivalent
+sampling skeleton layout refreshes, and absent modern model animation/sound bindings
+(skipping models whose game metadata is empty). Unsupported changes are reported
+and left untouched. Full contract: [docs/compatibility-repairs.md](docs/compatibility-repairs.md).
+
+## Workshop and skin editing (`workshop`, `trippy-skin`)
+
+`vpkmerge workshop` (`vpkmerge_core::workshop`, `vpkmerge_core::workshop_motion`)
+builds small override VPKs for Grimoire's Door Stuck editors without mutating base
+archives: material finishes (`finish`), translucent surface edits (`surface`),
+self-illumination (`glow`), UV-projected decals (`decal`), material flipbooks
+(`flipbook`), movement/mechanics VFX (`movement --kind dash|heavy-melee|parry` with
+per-part colors and custom glyph PNGs), and animation motion swaps (`motions`).
+`--mask PNG` scopes `trippy-skin --material`, `workshop finish`, `workshop surface`
+and `workshop glow` to a UV region. See [docs/workshop.md](docs/workshop.md) and
+[docs/skin-editing.md](docs/skin-editing.md).
+
 ## CI
 
-GitHub Actions on push to `main` and PRs:
+GitHub Actions on push and PRs to `main` and `open-sdk`:
 
-- `cargo fmt --check`
-- `cargo clippy --workspace --all-targets -- -D warnings` (workspace `[lints]` sets clippy pedantic with a few allows: `missing_errors_doc`, `missing_panics_doc`, `module_name_repetitions`)
-- `cargo test --workspace`
+- `cargo fmt --all --check`
+- `workbench` sidecar placeholder, then `cargo clippy --workspace --lib --bins --tests -- -D warnings` (workspace `[lints]` sets clippy pedantic with a few allows: `missing_errors_doc`, `missing_panics_doc`, `module_name_repetitions`)
+- `cargo test --workspace --lib --bins --tests`
+- Python tool unit tests (`python3 -m unittest tools.test_ability_capture tools.test_build_studios tools.test_sdk_compile`)
 - Cross-OS sanity (Windows + macOS) for `core` + `cli`
+- Linux release binary (`cargo zigbuild` targeting `x86_64-unknown-linux-gnu.2.35`, verified with `tools/check-glibc-floor.sh` and an Ubuntu 22.04 container smoke test)
 - Vite frontend build for the GUI
 
 ## Conventions
@@ -302,7 +387,7 @@ GitHub Actions on push to `main` and PRs:
 
 - `valve_pak::from_directory` walks the filesystem in OS-dependent order, so byte-exact output is not reproducible across runs. Same set of files, same content, different VPK hash. Fix needs an upstream patch.
 - No streaming or progress callbacks yet; large merges block.
-- `valve_pak` is vendored (`vendor/valve_pak`, copied from crates.io 0.1.0) with two fixes: `VPK::open` only reads the v2 MD5 section when the header declares it (>= 48 bytes). Upstream required it, so valid paks that omit it (common on GameBanana) failed to open with "failed to fill whole buffer". Regression tests: `vpkmerge-core/tests/optional_checksums.rs`. And the directory tree is read with `read_until` instead of one `read_exact` per byte (pak01 opens in ~33 ms instead of ~51). Keep any further vendored edits minimal and marked `vpkmerge patch`.
+- `valve_pak` is vendored (`vendor/valve_pak`, copied from crates.io 0.1.0) with three fixes: `VPK::open` only reads the v2 MD5 section when the header declares it (>= 48 bytes). Upstream required it, so valid paks that omit it (common on GameBanana) failed to open with "failed to fill whole buffer". Regression tests: `vpkmerge-core/tests/optional_checksums.rs`. And the directory tree is read with `read_until` instead of one `read_exact` per byte (pak01 opens in ~33 ms instead of ~51). And an extension's first directory may be an empty string: some packers write a root-level file that way instead of `" "` (seen on a community hero skin), and upstream read it as the end of the extension's directory list, then failed with "Invalid UTF-8 in cstring". Regression test: `vpkmerge-core/tests/empty_root_dir.rs`. Keep any further vendored edits minimal and marked `vpkmerge patch`.
 
 ## morphic (Source 2 texture decoder)
 
@@ -349,6 +434,13 @@ getting loose/generated files into a VPK so they can enter the merge pipeline.
 Built for a Grimoire per-ability sound picker (control `volume`/`pitch`/clip choice, not
 just swap the audio). Full writeup + the pending in-game verification step:
 [docs/spike-vsndevts-kv3.md](./docs/spike-vsndevts-kv3.md).
+
+`soundevents --with-format` wraps the JSON projection in `{ "format":
+{ "name": ..., "guid": ... }, "data": ... }`, exposing the stored schema
+without upgrading it. Unknown GUIDs have a null name. Default output stays
+unchanged; the flag conflicts with `--encode` and `--encode-vpk`.
+`morphic::kv3::Format::{name, guid}` and `SoundEvents::format()` expose this
+metadata to library callers.
 
 ## Sound swap (drop your own audio: `soundswap`)
 
@@ -623,6 +715,25 @@ are treated as sRGB and linearized. Refuses non-cubemap textures (no `CUBE_TEXTU
 flag). API: `vpkmerge_core::export_cubemap_hdr`, returning per-face mean luminance so
 a caller can sanity-check orientation (`py` should be the brightest sky face).
 
+## Viewer model and texture exports
+
+`model export` retains 0.28.0's `--mesh-group`, `--material-group` and
+`--material-override` selections alongside `--include-outline-shells`.
+Rigged and posed GLBs share schema-4 `extras.morphic` material data: packed
+opaque color-alpha metalness, normal-B roughness, constant AO and VTEX
+reflectivity. Opacity materials keep alpha as opacity. The full contract and
+prior source-channel verification are in [docs/hero-glb-material-data.md](docs/hero-glb-material-data.md).
+
+Mesh indices use the stored draw range plus `m_nBaseVertex` exactly once.
+`m_nAppliedIndexOffset` is compiler metadata, not an additional offset.
+
+`panorama dump --mips` exports the stored LDR mip chain plus PNG paths and
+metadata in a sidecar, preserving partial and NO_LOD chains. It selects face 0
+and slice 0. See [docs/vtex-stored-mips.md](docs/vtex-stored-mips.md).
+`cubemap --slice N` selects a cube from a cubemap array.
+`morphic::decode_at` selects array and volume slices; mip byte ranges include
+all stored faces and slices.
+
 ## Model vertex-color recolor (`.vmdl_c`)
 
 The **third** VFX recolor mechanism (after particle params + texture hue): some effects
@@ -775,11 +886,13 @@ vertex-color models), and one call recolors the whole set into a single addon VP
 that overrides the base in place. Pinned codenames (`pinned_hero_codenames`):
 `bookworm` (Paige, full particles+textures+models), `necro` (Graves, +tint
 materials), `yamato` (Yamato), `chrono` (Paradox), plus particle/texture/material
-heroes `abrams`, `archer`, `astro` (Holliday), `baba`, `bebop`, `chessmaster` (Solomon), `digger`, `doorman`,
+heroes `abrams`, `archer`, `artist` (Violet), `astro` (Holliday), `baba`, `bebop`, `chessmaster` (Solomon), `digger`, `doorman`,
 `drifter`, `dynamo`, `familiar`, `fencer` (Apollo), `frank`, `ghost` (Lady Geist),
 `haze`, `kelvin`, `nano` (Calico), `lash`, `mcginnis` (McGinnis), `magician`
-(Sinclair), `pocket`, `priest`, `punkgoat`, `ratking` (Rat King), `tengu`, `unicorn` (Celeste),
-`vampirebat` (Mina), `viper`, `viscous`, and `werewolf`. `gigawatt` (Seven) and
+(Sinclair), `nurse` (Nurse Harrow, + the vapors icon's vertex color), `pocket`, `priest`, `punkgoat`, `ratking` (Rat King), `tengu`, `unicorn` (Celeste),
+`vampirebat` (Mina), `viper`, `viscous`, and `werewolf`. `deadpack` (Deadman Danny)
+keeps his kit under the `airheart` dev name (`particles/{abilities,weapon_fx,heroes}/airheart/`;
+`recolor_qa::ALIASES` maps it). `gigawatt` (Seven) and
 `inferno` (Infernus) are particles plus extra out-of-dir prefixes (Infernus also pins
 his two additive body glow layers, `inferno_headglow` and `inferno_armglow`, with
 their glow textures); `hornet`,
@@ -912,8 +1025,10 @@ Deadlock heroes render through an NPR path built into `pbr.vfx`
 (`F_USE_NPR_LIGHTING=1` on 502/605 hero materials), and the toon controls
 (solid outlines, unlit) plus the specular side (sheen, glass) are all plain
 per-material params. `vpkmerge_core::vmat_style` sets or inserts them
-byte-faithfully (tagless 0/1 values fall back to a full re-encode on
-non-blobbed materials) and packs an addon VPK.
+byte-faithfully and packs an addon VPK. It never re-encodes a material: the game
+renders a re-encoded `.vmat_c` as a red wireframe. A tagless 0/1 float or vector
+(nothing to patch in place) rides a constant dynamic expression instead, and an
+int that cannot change in place fails (see `docs/skin-editing.md`).
 
 `vpkmerge vmat --vpk <VPK> [--base <VPK>] (--hero CODENAME | --entry PATH...)
 [--list] [--preset gem|glass|pbr|unlit|ink] [--tint COLOR] [--set-int NAME=V]
@@ -962,9 +1077,9 @@ in-game (2026-06-16) before the fix. `verify_v5_size_invariants` now guards both
 totals at pack time so a drift fails the edit instead of the game. `--set-expr`
 overriding an existing param takes the same path. The multi-blob fix is guarded
 offline by `verify_v5_size_invariants`; in-game rendering of the fixed path has
-not been independently re-confirmed. Other
-blobbed-`.vmat_c` edits that need the *re-encode* fallback (a tagless scalar with no
-data lane) still fail loudly, since an uncompressed re-emit renders red wireframe.
+not been independently re-confirmed. A tagless
+scalar with no data lane rides a constant expression on blobbed materials too, so
+nothing is ever re-encoded (an uncompressed re-emit renders red wireframe).
 480 shipped pak01 materials use these (430 on
 `pbr.vfx`); engine-supplied entity attributes (`$ent_health`, `$ent_age`,
 `$ent_origin`, ... + scene-side `$camera_origin`) enumerate from `strings` over

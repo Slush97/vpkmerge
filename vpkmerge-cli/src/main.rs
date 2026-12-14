@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+mod workshop;
 use clap::{Args, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use vpkmerge_core::{
@@ -61,6 +62,8 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Targeted material and movement effect editing for the workshop.
+    Workshop(workshop::WorkshopArgs),
     /// Inspect an SDK or compile staged addon sources through Proton.
     Sdk(SdkCmd),
     /// Check compiled KV3 resources against the game schema, or describe a
@@ -90,6 +93,9 @@ enum Command {
     /// the base entry path and it overrides in place, no `.vmat_c` edit needed.
     Texture(TextureCmd),
 
+    /// Read a compiled texture's original dimensions without decoding its pixels.
+    TextureInfo(TextureInfoCmd),
+
     /// Export a Source 2 cubemap texture (`.vtex_c`) to six Radiance `.hdr`
     /// face files (px/nx/py/ny/pz/nz.hdr, in `[+X, -X, +Y, -Y, +Z, -Z]` order).
     /// Decode-only: ships a real Deadlock IBL probe to the grimoire three.js
@@ -102,6 +108,12 @@ enum Command {
     /// text resourcecompiler takes as input, value flags and format GUID kept.
     /// For particles and soundevents that text is the editable source.
     Decompile(DecompileCmd),
+
+    /// Decode a 2D texture to linear Radiance HDR without clipping bright pixels.
+    TextureHdr(TextureHdrCmd),
+
+    /// Export all volume slices to a VTV1 RGBA pixel buffer, preserving data channels.
+    TextureVolume(TextureVolumeCmd),
 
     /// Recolor a hero's full ability VFX (particles + color textures + baked
     /// vertex colors) to one hue and pack it into a single addon VPK. The
@@ -161,6 +173,16 @@ enum Command {
     /// game, so fields Valve added since the mod was built are deleted. Compares
     /// each mod's copies against the game's pak and reports missing fields.
     VdataCheck(VdataCheckCmd),
+
+    /// Detect and heal model swaps built before Deadlock re-framed the
+    /// `root_motion` attachments (camera pivots, aim, zipline, lean). Such a
+    /// model breaks the hero's camera in game. `check` compares each mod's
+    /// models against the game's; `heal` copies the game's attachment offsets
+    /// and rotations onto the stale ones in place and repacks the VPK.
+    Attachments(AttachmentsCmd),
+
+    /// Restore missing game data, localization, sound bindings and verified animation interfaces.
+    Compatibility(CompatibilityCmd),
 
     /// Style hero material shader parameters (`.vmat_c`): gemstone sheen, glass,
     /// solid-ink NPR outlines, unlit, or full-PBR flips, via presets or raw
@@ -232,6 +254,7 @@ enum PanoramaAction {
 }
 
 #[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
 struct PanoramaDumpArgs {
     /// VPK to dump, e.g. a HUD mod `pak02_dir.vpk`.
     #[arg(long, value_name = "VPK")]
@@ -253,6 +276,10 @@ struct PanoramaDumpArgs {
     /// Do not write `_raw/<entry>` compiled/raw copies.
     #[arg(long)]
     no_raw: bool,
+
+    /// Also export every stored texture mip as RGBA PNG with a .mips.json sidecar.
+    #[arg(long)]
+    mips: bool,
 
     /// Emit the full report JSON to stdout instead of the short summary.
     #[arg(long)]
@@ -849,13 +876,19 @@ impl From<GlowArg> for SoulGlow {
 
 #[derive(Args)]
 struct SoundeventsCmd {
-    /// Path to a `.vsndevts_c` file, or (with --from-vpk) an entry path inside a VPK.
+    /// Compiled resource with KV3 DATA, such as `.vsndevts_c` or `.vpcf_c`.
+    /// With --from-vpk, INPUT is an entry path inside the VPK.
     input: PathBuf,
 
     /// Read INPUT as an entry path inside this VPK instead of a file on disk
     /// (e.g. `--from-vpk pak01_dir.vpk soundevents/hero/gigawatt.vsndevts_c`).
     #[arg(long, value_name = "VPK")]
     from_vpk: Option<PathBuf>,
+
+    /// Wrap JSON as {"format":{"name":"vpcf61","guid":"..."},"data":...}.
+    /// Name is null for unknown GUIDs. DATA is unchanged; no upgrades are applied.
+    #[arg(long, conflicts_with_all = ["encode", "encode_vpk"])]
+    with_format: bool,
 
     /// After applying edits, re-encode (uncompressed v4) to this loose file.
     #[arg(long, value_name = "FILE")]
@@ -947,6 +980,29 @@ struct CubemapCmd {
     /// Directory to write the six face files into (created if missing).
     #[arg(long = "out-dir", value_name = "DIR")]
     out_dir: PathBuf,
+    /// Cube index in a cubemap array, defaults to the first cube.
+    #[arg(long, default_value_t = 0)]
+    slice: u16,
+}
+
+#[derive(Args)]
+struct TextureVolumeCmd {
+    input: PathBuf,
+    #[arg(long)]
+    from_vpk: Option<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct TextureHdrCmd {
+    input: PathBuf,
+    #[arg(long, value_name = "VPK")]
+    from_vpk: Option<PathBuf>,
+    #[arg(long, value_name = "HDR")]
+    out: PathBuf,
+    #[arg(long, default_value_t = 2048)]
+    max_size: u32,
 }
 
 #[derive(Args)]
@@ -1100,6 +1156,12 @@ struct PrismCmd {
 
 #[derive(Args)]
 struct TrippySkinCmd {
+    /// Moo patch density multiplier (0.25..8). Other styles keep their original density.
+    #[arg(long, value_name = "DENSITY", default_value_t = 1.0)]
+    scale: f32,
+    /// Optional comma-separated RGB color stops. Requires --material.
+    #[arg(long, value_delimiter = ',', value_parser = parse_pattern_color, requires = "material", num_args = 1..=4)]
+    palette: Vec<[u8; 3]>,
     /// Hero model/material codename to repaint (e.g. `chrono` for Paradox).
     #[arg(long, value_name = "CODENAME")]
     hero: String,
@@ -1117,7 +1179,7 @@ struct TrippySkinCmd {
     encode_vpk: PathBuf,
 
     /// Procedural style: confetti, liquid, moire, kaleido, holo, glitch, thermal,
-    /// gradient, camo, carbon, galaxy, halftone, lava, or vaporwave.
+    /// gradient, camo, carbon, galaxy, halftone, lava, vaporwave, or moo.
     #[arg(long, value_name = "STYLE", default_value = "confetti")]
     style: String,
 
@@ -1136,6 +1198,41 @@ struct TrippySkinCmd {
     /// Target set: all, body, or weapons.
     #[arg(long, value_name = "TARGETS", default_value = "all")]
     targets: String,
+
+    /// Paint only this material and isolate its texture from other parts.
+    #[arg(long, value_name = "VMAT")]
+    material: Option<String>,
+
+    /// Rotate source colors, in degrees. Requires --material.
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    hue_shift: f64,
+
+    /// Source saturation multiplier. Requires --material.
+    #[arg(long, default_value_t = 1.0)]
+    saturation: f64,
+
+    /// Source HSV value multiplier. Requires --material.
+    #[arg(long, default_value_t = 1.0)]
+    brightness: f64,
+
+    /// Paint the selected material in this RGB color, retaining luminance detail.
+    #[arg(long, value_parser = parse_pattern_color, requires = "material")]
+    repaint: Option<[u8; 3]>,
+
+    /// Limit the edit to the white area of this UV mask PNG (any size; resized to the
+    /// texture). The rest of the texture and every material parameter stay unchanged.
+    #[arg(long, value_name = "PNG", requires = "material")]
+    mask: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct TextureInfoCmd {
+    #[arg(long)]
+    vpk: PathBuf,
+    #[arg(long)]
+    base: Option<PathBuf>,
+    #[arg(long)]
+    entry: String,
 }
 
 #[derive(Args)]
@@ -1157,7 +1254,7 @@ struct TrippyVfxCmd {
     encode_vpk: PathBuf,
 
     /// Procedural style: confetti, liquid, moire, kaleido, holo, glitch, thermal,
-    /// gradient, camo, carbon, galaxy, halftone, lava, or vaporwave.
+    /// gradient, camo, carbon, galaxy, halftone, lava, vaporwave, or moo.
     #[arg(long, value_name = "STYLE", default_value = "confetti")]
     style: String,
 
@@ -1271,8 +1368,14 @@ struct SkinRecolorCmd {
 
 #[derive(Args)]
 struct TrippyPreviewCmd {
+    /// Moo patch density multiplier (0.25..8), matching trippy-skin.
+    #[arg(long, value_name = "DENSITY", default_value_t = 1.0)]
+    scale: f32,
+    /// Optional comma-separated RGB color stops.
+    #[arg(long, value_delimiter = ',', value_parser = parse_pattern_color, num_args = 1..=4)]
+    palette: Vec<[u8; 3]>,
     /// Procedural style: confetti, liquid, moire, kaleido, holo, glitch, thermal,
-    /// gradient, camo, carbon, galaxy, halftone, lava, or vaporwave.
+    /// gradient, camo, carbon, galaxy, halftone, lava, vaporwave, or moo.
     #[arg(long, value_name = "STYLE", default_value = "confetti")]
     style: String,
 
@@ -1366,6 +1469,97 @@ struct VdataCheckCmd {
 
     /// Emit a machine-readable JSON array (untruncated) instead of text. A mod
     /// that fails to open gets an `error` field and does not fail the run.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct CompatibilityCmd {
+    #[command(subcommand)]
+    action: CompatibilityAction,
+}
+
+#[derive(Subcommand)]
+enum CompatibilityAction {
+    /// Preview verified repairs and unsupported differences without writing.
+    Check(CompatibilityCheckArgs),
+    /// Write verified repairs to a new VPK, retaining every unrelated entry.
+    Heal(CompatibilityHealArgs),
+}
+
+#[derive(Args)]
+struct CompatibilityCheckArgs {
+    #[arg(long)]
+    base: PathBuf,
+    #[arg(required = true)]
+    mods: Vec<PathBuf>,
+    /// Other enabled mods override animation resources. Decline rig repairs.
+    #[arg(long)]
+    animation_overrides: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct CompatibilityHealArgs {
+    #[arg(long)]
+    base: PathBuf,
+    input: PathBuf,
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long)]
+    animation_overrides: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct AttachmentsCmd {
+    #[command(subcommand)]
+    action: AttachmentsAction,
+}
+
+#[derive(Subcommand)]
+enum AttachmentsAction {
+    /// Report each mod model's `root_motion` attachments against the game's.
+    Check(AttachmentsCheckArgs),
+
+    /// Rewrite the stale models' `root_motion` attachments with the game's and
+    /// write the patched VPK to `--output`, every other entry unchanged. Writes
+    /// nothing when no model is stale.
+    Heal(AttachmentsHealArgs),
+}
+
+#[derive(Args)]
+struct AttachmentsCheckArgs {
+    /// The game's `citadel/pak01_dir.vpk`.
+    #[arg(long, value_name = "VPK")]
+    base: PathBuf,
+
+    /// Mod VPKs to check (`*_dir.vpk`).
+    #[arg(required = true)]
+    mods: Vec<PathBuf>,
+
+    /// Emit a machine-readable JSON array instead of text. A mod that fails to
+    /// open gets an `error` field and does not fail the run.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct AttachmentsHealArgs {
+    /// The game's `citadel/pak01_dir.vpk`.
+    #[arg(long, value_name = "VPK")]
+    base: PathBuf,
+
+    /// Mod VPK to heal (`*_dir.vpk`).
+    input: PathBuf,
+
+    /// Patched VPK path. Must differ from the input.
+    #[arg(long, value_name = "VPK")]
+    output: PathBuf,
+
+    /// Print the healed models as JSON instead of text.
     #[arg(long)]
     json: bool,
 }
@@ -1490,6 +1684,9 @@ struct ModelCmd {
 enum ModelAction {
     /// Export a model entry to a textured binary glTF (`.glb`).
     Export(ModelExportArgs),
+
+    /// Export a JSON array of static scene models, sharing open VPK directories.
+    ExportScene(ModelExportSceneArgs),
 
     /// Edit a model and pack the result into an addon VPK. Reshape existing
     /// geometry (vertex displacement via `--scale`/`--translate` or a Blender
@@ -1751,7 +1948,31 @@ struct ModelRecolorArgs {
 }
 
 #[derive(Args)]
+struct ModelExportSceneArgs {
+    #[arg(long)]
+    vpk: PathBuf,
+    #[arg(long)]
+    base: Option<PathBuf>,
+    /// JSON requests: entry, out, optional pose, materialGroup and materialOverrides.
+    #[arg(long)]
+    manifest: PathBuf,
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(16..))]
+    max_texture: u32,
+}
+
+#[derive(Args)]
 struct ModelExportArgs {
+    /// Authored body group to preview (for example `inflated`). Does not modify the VPK.
+    #[arg(long, value_name = "NAME")]
+    mesh_group: Option<String>,
+
+    /// Authored material group to preview (for example `shadow` or `ultimate`).
+    #[arg(long, value_name = "NAME")]
+    material_group: Option<String>,
+
+    /// Preview a model particle's authored material override on every surface.
+    #[arg(long, value_name = "VMAT")]
+    material_override: Option<String>,
     /// VPK containing the `.vmdl_c` (a skin VPK, or the base pak itself).
     #[arg(long, value_name = "VPK")]
     vpk: PathBuf,
@@ -1812,6 +2033,11 @@ struct ModelExportArgs {
     /// preview: smaller `.glb`, faster export and load).
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(16..))]
     max_texture: Option<u32>,
+
+    /// Preserve authored outline/jitter meshes, marked with `morphic_shell` extras.
+    /// Requires a Source 2-aware renderer; ordinary glTF viewers may show opaque hulls.
+    #[arg(long)]
+    include_outline_shells: bool,
 
     /// Output `.glb` path.
     #[arg(long, value_name = "FILE")]
@@ -2402,6 +2628,7 @@ fn run_sdk(args: &SdkCmd) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Some(Command::Workshop(args)) => workshop::run(args),
         Some(Command::Sdk(args)) => run_sdk(&args),
         Some(Command::Schema(args)) => run_schema(&args),
         Some(Command::Recipe(args)) => run_recipe(&args),
@@ -2410,8 +2637,31 @@ fn main() -> Result<()> {
         Some(Command::Model(args)) => run_model(args),
         Some(Command::Soundevents(args)) => run_soundevents(args),
         Some(Command::Texture(args)) => run_texture(args),
+        Some(Command::TextureInfo(args)) => {
+            let info =
+                vpkmerge_core::trippy::texture_info(&args.vpk, args.base.as_deref(), &args.entry)?;
+            println!(
+                "{{\"width\":{},\"height\":{},\"depth\":{},\"format\":\"{}\"}}",
+                info.width,
+                info.height,
+                info.depth,
+                info.format.name()
+            );
+            Ok(())
+        }
         Some(Command::Cubemap(args)) => run_cubemap(&args),
         Some(Command::Decompile(args)) => run_decompile(&args),
+        Some(Command::TextureVolume(args)) => vpkmerge_core::cubemap::export_texture_volume(
+            &args.input,
+            args.from_vpk.as_deref(),
+            &args.out,
+        ),
+        Some(Command::TextureHdr(args)) => vpkmerge_core::cubemap::export_texture_hdr(
+            &args.input,
+            args.from_vpk.as_deref(),
+            &args.out,
+            args.max_size,
+        ),
         Some(Command::RecolorHero(args)) => run_recolor_hero(&args),
         Some(Command::Prism(args)) => run_prism(&args),
         Some(Command::TrippySkin(args)) => run_trippy_skin(&args),
@@ -2422,6 +2672,11 @@ fn main() -> Result<()> {
         Some(Command::RainbowScan(args)) => run_rainbow_scan(&args),
         Some(Command::RecolorQa(args)) => run_recolor_qa(&args),
         Some(Command::VdataCheck(args)) => run_vdata_check(&args),
+        Some(Command::Compatibility(args)) => run_compatibility(args),
+        Some(Command::Attachments(args)) => match &args.action {
+            AttachmentsAction::Check(a) => run_attachments_check(a),
+            AttachmentsAction::Heal(a) => run_attachments_heal(a),
+        },
         Some(Command::Vmat(args)) => run_vmat(&args),
         Some(Command::Icon(args)) => run_icon(&args),
         Some(Command::Soundswap(args)) => run_soundswap(&args),
@@ -2459,6 +2714,22 @@ fn parse_pose(spec: &str) -> Result<PoseSelection> {
 fn run_model(args: ModelCmd) -> Result<()> {
     match args.action {
         Some(ModelAction::Export(e)) => return run_model_export(&e),
+        Some(ModelAction::ExportScene(e)) => {
+            let requests: Vec<vpkmerge_core::model::SceneModelRequest> =
+                serde_json::from_slice(&std::fs::read(&e.manifest)?)?;
+            let failures = vpkmerge_core::model::export_scene_models(
+                &e.vpk,
+                e.base.as_deref(),
+                &requests,
+                GlbOptions {
+                    max_texture_edge: Some(e.max_texture),
+                    include_outline_shells: false,
+                },
+            )?;
+            println!("{}", serde_json::to_string(&failures)?);
+            return Ok(());
+        }
+
         Some(ModelAction::Edit(e)) => return run_model_edit(e),
         Some(ModelAction::Recolor(e)) => return run_model_recolor(&e),
         Some(ModelAction::Mask(m)) => return run_model_mask(&m),
@@ -2562,8 +2833,7 @@ fn run_model_live_materials(m: &ModelLiveMaterialsArgs) -> Result<()> {
         first
             .localized_name
             .as_deref()
-            .map(|s| format!(" ({s})"))
-            .unwrap_or_default(),
+            .map_or_default(|s| format!(" ({s})")),
         first.model_entry,
         materials.len()
     );
@@ -2893,6 +3163,12 @@ fn print_uv_segments(segs: &[vpkmerge_core::UvSegmentInfo], by: SegmentBy) {
 }
 
 fn run_model_export(e: &ModelExportArgs) -> Result<()> {
+    let variant = vpkmerge_core::ModelVariant {
+        mesh_group: e.mesh_group.clone(),
+        material_group: e.material_group.clone(),
+        material_override: e.material_override.clone(),
+        ..Default::default()
+    };
     let pose = e.pose.as_deref().map(parse_pose).transpose()?.map(|mut p| {
         p.require = e.require_pose;
         p
@@ -2904,13 +3180,30 @@ fn run_model_export(e: &ModelExportArgs) -> Result<()> {
     };
     let glb = GlbOptions {
         max_texture_edge: e.max_texture,
+        include_outline_shells: e.include_outline_shells,
     };
     match (&e.entry, &e.hero) {
-        (Some(entry), _) => export_model(&e.vpk, entry, e.base.as_deref(), &anim, glb, &e.out)
-            .with_context(|| format!("exporting {entry} from {}", e.vpk.display()))?,
+        (Some(entry), _) => export_model(
+            &e.vpk,
+            entry,
+            e.base.as_deref(),
+            &anim,
+            &variant,
+            glb,
+            &e.out,
+        )
+        .with_context(|| format!("exporting {entry} from {}", e.vpk.display()))?,
         (None, Some(hero)) => {
-            export_hero_model(&e.vpk, hero, e.base.as_deref(), &anim, glb, &e.out)
-                .with_context(|| format!("exporting hero {hero} from {}", e.vpk.display()))?;
+            export_hero_model(
+                &e.vpk,
+                hero,
+                e.base.as_deref(),
+                &anim,
+                &variant,
+                glb,
+                &e.out,
+            )
+            .with_context(|| format!("exporting hero {hero} from {}", e.vpk.display()))?;
         }
         (None, None) => anyhow::bail!("model export: provide --entry or --hero"),
     }
@@ -3746,6 +4039,7 @@ fn run_soundevents(args: SoundeventsCmd) -> Result<()> {
         vpk_entry,
         swap_vsnd,
         set,
+        with_format,
     } = args;
 
     let label = match &from_vpk {
@@ -3835,7 +4129,14 @@ fn run_soundevents(args: SoundeventsCmd) -> Result<()> {
             );
         }
     } else {
-        let json = serde_json::to_string_pretty(&se.to_json()).context("serializing JSON")?;
+        let data = se.to_json();
+        let output = if with_format {
+            let format = se.format()?;
+            serde_json::json!({"format": {"name": format.name(), "guid": format.guid()}, "data": data})
+        } else {
+            data
+        };
+        let json = serde_json::to_string_pretty(&output).context("serializing JSON")?;
         println!("{json}");
     }
     Ok(())
@@ -3989,8 +4290,12 @@ fn run_cubemap(args: &CubemapCmd) -> Result<()> {
         Some(vpk) => format!("{} @ {}", args.input.display(), vpk.display()),
         None => args.input.display().to_string(),
     };
-    let reports =
-        vpkmerge_core::export_cubemap_hdr(&args.input, args.from_vpk.as_deref(), &args.out_dir)?;
+    let reports = vpkmerge_core::export_cubemap_hdr_at(
+        &args.input,
+        args.from_vpk.as_deref(),
+        &args.out_dir,
+        args.slice,
+    )?;
     eprintln!("{label}: {} faces decoded at mip 0", reports.len());
     for r in &reports {
         eprintln!(
@@ -4278,6 +4583,7 @@ fn run_panorama_dump(args: &PanoramaDumpArgs) -> Result<()> {
     let options = PanoramaDumpOptions {
         include_all: !args.panorama_only,
         include_raw: !args.no_raw,
+        mips: args.mips,
         prefixes: args.prefix.clone(),
     };
     let report = vpkmerge_core::dump_panorama_workspace(&args.vpk, &args.out_dir, &options)?;
@@ -5332,18 +5638,30 @@ fn parse_skin_selector(
     Ok(pick)
 }
 
+fn parse_pattern_color(value: &str) -> std::result::Result<[u8; 3], String> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Expected a six-digit RGB color".into());
+    }
+    let channel =
+        |start| u8::from_str_radix(&hex[start..start + 2], 16).map_err(|error| error.to_string());
+    Ok([channel(0)?, channel(2)?, channel(4)?])
+}
+
 fn run_trippy_preview(args: &TrippyPreviewCmd) -> Result<()> {
     let style = vpkmerge_core::TrippyStyle::from_name(&args.style)
         .map_err(|e| anyhow::anyhow!("--style: {e:#}"))?;
     let frames = args.frames.clamp(1, 48);
     let size = args.size.clamp(16, 512);
-    let sprite = vpkmerge_core::trippy_preview_sprite(
+    let sprite = vpkmerge_core::trippy::trippy_preview_sprite_scaled(
         style,
         args.phase,
         args.scroll,
         args.intensity,
         frames,
         size,
+        &args.palette,
+        args.scale,
     )
     .with_context(|| format!("rendering {} trippy preview sprite", style.as_str()))?;
     std::fs::write(&args.out, &sprite)
@@ -5359,6 +5677,7 @@ fn run_trippy_preview(args: &TrippyPreviewCmd) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::float_cmp)]
 fn run_trippy_skin(args: &TrippySkinCmd) -> Result<()> {
     let style = vpkmerge_core::TrippyStyle::from_name(&args.style)
         .map_err(|e| anyhow::anyhow!("--style: {e:#}"))?;
@@ -5371,12 +5690,39 @@ fn run_trippy_skin(args: &TrippySkinCmd) -> Result<()> {
     };
     let options = vpkmerge_core::TrippySkinOptions {
         style,
+        palette: args.palette.clone(),
         intensity: args.intensity,
         phase: args.phase,
         scroll: args.scroll,
+        scale: args.scale,
         include_body,
         include_weapons,
     };
+    if let Some(material) = &args.material {
+        let mask = args
+            .mask
+            .as_ref()
+            .map(|path| std::fs::read(path).with_context(|| format!("reading {}", path.display())))
+            .transpose()?;
+        return vpkmerge_core::trippy::edit_material_region_to_addon(
+            &args.vpk,
+            args.base.as_deref(),
+            material,
+            &options,
+            &vpkmerge_core::trippy::MaterialColorAdjustments {
+                hue: args.hue_shift,
+                saturation: args.saturation,
+                brightness: args.brightness,
+                repaint: args.repaint,
+            },
+            mask.as_deref(),
+            &args.encode_vpk,
+        );
+    }
+    anyhow::ensure!(
+        args.hue_shift == 0.0 && args.saturation == 1.0 && args.brightness == 1.0,
+        "Color adjustments require --material"
+    );
     let report = vpkmerge_core::trippy_skin_to_addon(
         &args.vpk,
         args.base.as_deref(),
@@ -6020,6 +6366,107 @@ fn print_vdata_paths(label: &str, paths: &[String], limit: usize) {
     }
 }
 
+fn run_attachments_check(args: &AttachmentsCheckArgs) -> Result<()> {
+    use vpkmerge_core::{AttachmentHealer, AttachmentStatus};
+
+    let mut healer = AttachmentHealer::new(&args.base);
+    let mut json_out = Vec::new();
+    let mut failed = 0usize;
+    let mut stale_mods = 0usize;
+    for path in &args.mods {
+        let name = path.display().to_string();
+        if !args.json {
+            println!("{name}");
+        }
+        let reports = match healer.check(path) {
+            Ok(r) => r,
+            Err(e) => {
+                failed += 1;
+                if args.json {
+                    json_out.push(serde_json::json!({ "mod": name, "error": format!("{e:#}") }));
+                } else {
+                    println!("  error: {e:#}");
+                }
+                continue;
+            }
+        };
+        if reports.iter().any(|r| r.status == AttachmentStatus::Stale) {
+            stale_mods += 1;
+        }
+        if args.json {
+            json_out.push(serde_json::json!({ "mod": name, "reports": reports }));
+            continue;
+        }
+        if reports.is_empty() {
+            println!("  no .vmdl_c entries");
+        }
+        for r in &reports {
+            match r.status {
+                AttachmentStatus::Stale => {
+                    println!("  {}  stale: {}", r.entry, r.stale.join(", "));
+                }
+                AttachmentStatus::Current => println!("  {}  current", r.entry),
+                AttachmentStatus::NotInGame => {
+                    println!("  {}  not in game: nothing to compare", r.entry);
+                }
+                AttachmentStatus::Unaffected => {
+                    println!("  {}  unaffected: no root_motion attachments", r.entry);
+                }
+                AttachmentStatus::Undecodable => println!(
+                    "  {}  undecodable: {}",
+                    r.entry,
+                    r.error.as_deref().unwrap_or("unknown error")
+                ),
+            }
+        }
+    }
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json_out).context("serializing JSON")?
+        );
+    }
+    eprintln!(
+        "{stale_mods} of {} mods ship stale model attachments",
+        args.mods.len()
+    );
+    if failed > 0 {
+        if args.json {
+            eprintln!("{failed} mod(s) failed to open; see their \"error\" fields");
+        } else {
+            anyhow::bail!("{failed} mod(s) failed to open");
+        }
+    }
+    Ok(())
+}
+
+fn run_attachments_heal(args: &AttachmentsHealArgs) -> Result<()> {
+    let healed = vpkmerge_core::AttachmentHealer::new(&args.base)
+        .heal(&args.input, &args.output)
+        .with_context(|| format!("healing {}", args.input.display()))?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&healed).context("serializing JSON")?
+        );
+        return Ok(());
+    }
+    if healed.is_empty() {
+        println!("nothing to heal: no stale models, wrote nothing");
+        return Ok(());
+    }
+    for model in &healed {
+        println!(
+            "  {}  {} attachments across {} MDAT blocks",
+            model.entry,
+            model.attachments.len(),
+            model.blocks
+        );
+    }
+    println!("wrote {}", args.output.display());
+    Ok(())
+}
+
 fn run_rainbow_scan(args: &RainbowScanCmd) -> Result<()> {
     let heroes: Vec<String> = if args.heroes.is_empty() {
         vpkmerge_core::pinned_hero_codenames()
@@ -6142,7 +6589,7 @@ fn run_recolor_qa(args: &RecolorQaCmd) -> Result<()> {
             ];
             for (label, findings) in sections {
                 for f in findings {
-                    let suggest = f.suggest.map(|s| format!(" -> {s}")).unwrap_or_default();
+                    let suggest = f.suggest.map_or_default(|s| format!(" -> {s}"));
                     println!(
                         "  {label:<9} {:<13} {}{suggest}\n            {}",
                         f.kind, f.entry, f.detail
@@ -6235,6 +6682,33 @@ fn predicate_matches(pred: &PathPredicate, path: &str) -> bool {
     match pred {
         PathPredicate::AnyPrefix(prefixes) => prefixes.iter().any(|p| path.starts_with(p)),
     }
+}
+
+fn run_compatibility(args: CompatibilityCmd) -> Result<()> {
+    use vpkmerge_core::CompatibilityRepairer;
+    match args.action {
+        CompatibilityAction::Check(args) => {
+            let mut repairer = CompatibilityRepairer::new(&args.base)?;
+            let mut results = Vec::new();
+            for input in args.mods {
+                let row = match repairer.check(&input, args.animation_overrides) {
+                    Ok(reports) => serde_json::json!({"mod": input, "reports": reports}),
+                    Err(error) => serde_json::json!({"mod": input, "error": format!("{error:#}")}),
+                };
+                results.push(row);
+            }
+            println!("{}", serde_json::to_string(&results)?);
+        }
+        CompatibilityAction::Heal(args) => {
+            let reports = CompatibilityRepairer::new(&args.base)?.heal(
+                &args.input,
+                &args.output,
+                args.animation_overrides,
+            )?;
+            println!("{}", serde_json::to_string(&reports)?);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

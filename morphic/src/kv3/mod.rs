@@ -12,6 +12,8 @@
 //! Layout and algorithms are ported from `ValveResourceFormat` (MIT); see the
 //! `reader` and `writer` submodules.
 
+mod format;
+mod legacy;
 mod patch;
 mod reader;
 mod rewrap;
@@ -20,10 +22,11 @@ mod types;
 mod wire;
 mod writer;
 
+pub use format::Format;
 pub use patch::{
-    insert_array_element_adding, insert_object_member_adding, neutralize_draw_calls, set_blob,
-    set_bools, set_doubles, set_floats, set_scalars, set_sole_blob, set_strings,
-    set_strings_adding, Seg,
+    insert_array_element_adding, insert_array_element_adding_flagged, insert_object_member_adding,
+    neutralize_draw_calls, set_blob, set_bools, set_doubles, set_floats, set_reals, set_scalars,
+    set_sole_blob, set_strings, set_strings_adding, Seg,
 };
 pub use rewrap::rewrap_uncompressed;
 pub use types::Value;
@@ -55,65 +58,12 @@ pub(crate) mod node {
     pub const FLOAT: u8 = 19;
     pub const INT16: u8 = 20;
     pub const UINT16: u8 = 21;
+    pub const INT8: u8 = 22;
     pub const INT32_AS_BYTE: u8 = 23;
     pub const ARRAY_TYPE_BYTE_LENGTH: u8 = 24;
     pub const ARRAY_TYPE_AUXILIARY_BUFFER: u8 = 25;
-}
-
-/// The 16-byte KV3 format GUID from the payload header. It names the schema
-/// (soundevents, material, generic, ...); the engine keys on it, so a faithful
-/// re-encode must carry the original through rather than substitute a generic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Format(pub [u8; 16]);
-
-impl Format {
-    /// Read the format GUID from a binary KV3 payload (bytes 4..20, right after
-    /// the 4-byte magic). Errors if the slice is too short or not binary KV3.
-    pub fn from_payload(data: &[u8]) -> Result<Self, DecodeError> {
-        if data.len() < 20 {
-            return Err(DecodeError::Truncated {
-                offset: 0,
-                needed: 20,
-                had: data.len(),
-            });
-        }
-        let mut guid = [0u8; 16];
-        guid.copy_from_slice(&data[4..20]);
-        Ok(Self(guid))
-    }
-
-    /// The GUID in its text form (`dd571be4-586e-4f41-8b2d-5bbc969e1c53`): the
-    /// first three groups are stored little-endian.
-    #[must_use]
-    pub fn guid(&self) -> String {
-        let b = &self.0;
-        format!(
-            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:012x}",
-            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            u16::from_le_bytes([b[4], b[5]]),
-            u16::from_le_bytes([b[6], b[7]]),
-            b[8],
-            b[9],
-            u64::from_be_bytes([0, 0, b[10], b[11], b[12], b[13], b[14], b[15]])
-        )
-    }
-
-    /// Inverse of [`guid`](Self::guid).
-    #[must_use]
-    pub fn from_guid(text: &str) -> Option<Self> {
-        let hex: String = text.chars().filter(|c| *c != '-').collect();
-        if hex.len() != 32 || text.len() != 36 {
-            return None;
-        }
-        let mut raw = [0u8; 16];
-        for (i, byte) in raw.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
-        }
-        raw[..4].reverse();
-        raw[4..6].reverse();
-        raw[6..8].reverse();
-        Some(Self(raw))
-    }
+    pub const UINT32_ZERO: u8 = 26;
+    pub const UINT32_ONE: u8 = 27;
 }
 
 /// Decode a binary KV3 DATA payload into a [`Value`] tree.
@@ -133,4 +83,19 @@ pub fn decode_lossless(data: &[u8]) -> Result<Document, DecodeError> {
 #[must_use]
 pub fn encode(value: &Value, format: &Format) -> Vec<u8> {
     writer::encode(value, format)
+}
+
+/// Semantic KV3 flags by object/array path. Resource references must retain these
+/// even when structural edits change the layout of the type stream.
+pub type ValueFlags = std::collections::BTreeMap<Vec<Seg>, u8>;
+
+/// Decode values and their semantic flags, including flags inherited by typed-array items.
+pub fn decode_flagged(data: &[u8]) -> Result<(Value, ValueFlags), DecodeError> {
+    reader::decode_flagged(data)
+}
+
+/// Encode a structural edit while retaining each surviving value's semantic flag.
+#[must_use]
+pub fn encode_flagged(value: &Value, format: &Format, flags: &ValueFlags) -> Vec<u8> {
+    writer::encode_flagged(value, format, flags)
 }

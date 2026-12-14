@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub mod model;
 pub mod portrait;
+pub mod schema;
 pub mod sdk;
 pub use model::{
     apply_model_edit_glb, bake_uv_atlas, bake_uv_mask, edit_model_geometry, export_femodel_json,
@@ -78,6 +79,11 @@ pub mod cubemap;
 pub use cubemap::{
     export_cubemap_hdr, export_cubemap_hdr_at, CubemapFaceReport, CUBEMAP_FACE_NAMES,
 };
+
+pub mod decompile;
+pub use decompile::{decompile, format_name_for};
+
+pub mod recipe;
 
 pub mod recolor;
 pub use recolor::{

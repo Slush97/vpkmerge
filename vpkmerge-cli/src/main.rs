@@ -66,6 +66,13 @@ enum Command {
     Workshop(workshop::WorkshopArgs),
     /// Inspect an SDK or compile staged addon sources through Proton.
     Sdk(SdkCmd),
+    /// Check compiled KV3 resources against the game schema, or describe a
+    /// schema class for editors.
+    Schema(SchemaCmd),
+    /// Keep a mod as replayable edits (JSON Lines): decompile game sources into
+    /// a content tree, change schema-checked values, and replay recipes onto a
+    /// new game build, reporting values the game changed since.
+    Recipe(RecipeCmd),
     /// Route entries from one VPK into N output VPKs by path predicate.
     Split(SplitCmd),
 
@@ -96,6 +103,11 @@ enum Command {
     /// materials/skybox/sky_dl_dusk_ibl_exr_3dabb6cd.vtex_c --from-vpk
     /// pak01_dir.vpk --out-dir dusk-ibl`.
     Cubemap(CubemapCmd),
+
+    /// Print a compiled KV3 resource (`.vpcf_c`, `.vsndevts_c`, ...) as the KV3
+    /// text resourcecompiler takes as input, value flags and format GUID kept.
+    /// For particles and soundevents that text is the editable source.
+    Decompile(DecompileCmd),
 
     /// Decode a 2D texture to linear Radiance HDR without clipping bright pixels.
     TextureHdr(TextureHdrCmd),
@@ -977,6 +989,25 @@ struct TextureHdrCmd {
     out: PathBuf,
     #[arg(long, default_value_t = 2048)]
     max_size: u32,
+}
+
+#[derive(Args)]
+struct DecompileCmd {
+    /// VPK to read `--entry` from (e.g. `pak01_dir.vpk`).
+    #[arg(long, value_name = "VPK", requires = "entry", conflicts_with = "file")]
+    vpk: Option<PathBuf>,
+
+    /// Entry path inside `--vpk` (e.g. `particles/abilities/bookworm/bookworm_ultimate_model.vpcf_c`).
+    #[arg(long, value_name = "PATH", requires = "vpk")]
+    entry: Option<String>,
+
+    /// A compiled resource file on disk.
+    #[arg(long, value_name = "FILE", required_unless_present = "vpk")]
+    file: Option<PathBuf>,
+
+    /// Write the text here instead of stdout.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -2122,6 +2153,155 @@ impl From<PortraitInfo> for ManifestEntry {
 }
 
 #[derive(Args)]
+struct SchemaCmd {
+    /// Parsed schema directory (`tools/csdk-native/schema/parse_schemas.py`
+    /// output). Defaults to `VPKMERGE_SCHEMA_DIR`.
+    #[arg(long, value_name = "DIR", global = true)]
+    schema: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: SchemaCommand,
+}
+
+#[derive(Subcommand)]
+enum SchemaCommand {
+    /// Validate a compiled KV3 resource (a `.vpcf_c`, ...) against the schema:
+    /// unknown classes and fields, wrong value types, unknown enum values.
+    /// Exits 1 when there are findings.
+    Check(SchemaCheckArgs),
+    /// Print a class's fields, inherited ones first, with type, default and the
+    /// editor metadata (friendly name, group, hide condition).
+    Describe(SchemaDescribeArgs),
+}
+
+#[derive(Args)]
+struct SchemaCheckArgs {
+    /// VPK to read `--entry` from.
+    #[arg(long, value_name = "VPK", requires = "entry", conflicts_with = "file")]
+    vpk: Option<PathBuf>,
+
+    /// Entry inside `--vpk` (e.g. `particles/generic/foo.vpcf_c`).
+    #[arg(long, value_name = "PATH", requires = "vpk")]
+    entry: Option<String>,
+
+    /// A compiled resource on disk.
+    #[arg(long, value_name = "FILE", required_unless_present = "vpk")]
+    file: Option<PathBuf>,
+
+    /// Emit `{resource, build, findings}` as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct SchemaDescribeArgs {
+    /// Class name, e.g. `C_OP_FadeAndKill`.
+    class: String,
+
+    /// Emit the full description as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct RecipeCmd {
+    /// Parsed schema directory. Defaults to `VPKMERGE_SCHEMA_DIR`.
+    #[arg(long, value_name = "DIR", global = true)]
+    schema: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: RecipeCommand,
+}
+
+#[derive(Subcommand)]
+enum RecipeCommand {
+    /// Decompile a game entry into the content tree and record it.
+    Source(RecipeSourceArgs),
+    /// Change one schema-checked value in a source file, in place, and record
+    /// it. Prints the change as one JSON line.
+    Set(RecipeSetArgs),
+    /// Replay recipes in order into a content tree, decompiling sources from
+    /// `--vpk`. Later recipes win where two set the same value.
+    Replay(RecipeReplayArgs),
+    /// Print a source file as JSON (classes, fields, values) for editors.
+    Show(RecipeShowArgs),
+}
+
+#[derive(Args)]
+struct RecipeShowArgs {
+    /// Content root `FILE` is relative to.
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+
+    /// Source file under `--root`.
+    file: String,
+}
+
+#[derive(Args)]
+struct RecipeSourceArgs {
+    /// Recipe to append to.
+    #[arg(long, value_name = "FILE")]
+    recipe: PathBuf,
+
+    /// Content root the source paths are relative to (an addon's content dir).
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+
+    /// Game pak to read `--entry` from.
+    #[arg(long, value_name = "VPK")]
+    vpk: PathBuf,
+
+    /// Compiled entry, e.g. `particles/generic/foo.vpcf_c`.
+    #[arg(long, value_name = "PATH")]
+    entry: String,
+
+    /// Source path under `--root`. Defaults to the entry without `_c`.
+    #[arg(long = "as", value_name = "PATH")]
+    file: Option<String>,
+}
+
+#[derive(Args)]
+struct RecipeSetArgs {
+    /// Recipe to append to. Without it the file is edited and nothing recorded.
+    #[arg(long, value_name = "FILE")]
+    recipe: Option<PathBuf>,
+
+    /// Content root `FILE` is relative to.
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+
+    /// Source file under `--root`, e.g. `particles/livetest/test_fx.vpcf`.
+    file: String,
+
+    /// Value path: fields joined by `.`, list items as `[N]`, `[Class]` or
+    /// `[Class#N]`, e.g. `m_Renderers[C_OP_RenderModels].m_nColorBlendType`.
+    path: String,
+
+    /// New value as JSON (`0.5`, `[255, 40, 200]`, `"PARTICLE_COLOR_BLEND_ADD"`).
+    /// Text that is not JSON is taken as a string.
+    value: String,
+}
+
+#[derive(Args)]
+struct RecipeReplayArgs {
+    /// Content root to replay into.
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+
+    /// Game pak that `source` steps decompile from.
+    #[arg(long, value_name = "VPK")]
+    vpk: PathBuf,
+
+    /// Recipes, applied in order.
+    #[arg(required = true)]
+    recipes: Vec<PathBuf>,
+
+    /// Emit the replay report as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct SdkCmd {
     #[command(subcommand)]
     command: SdkCommand,
@@ -2357,6 +2537,8 @@ fn main() -> Result<()> {
     match cli.cmd {
         Some(Command::Workshop(args)) => workshop::run(args),
         Some(Command::Sdk(args)) => run_sdk(&args),
+        Some(Command::Schema(args)) => run_schema(&args),
+        Some(Command::Recipe(args)) => run_recipe(&args),
         Some(Command::Split(args)) => run_split(args),
         Some(Command::Portrait(args)) => run_portrait(args),
         Some(Command::Model(args)) => run_model(args),
@@ -2375,6 +2557,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Cubemap(args)) => run_cubemap(&args),
+        Some(Command::Decompile(args)) => run_decompile(&args),
         Some(Command::TextureVolume(args)) => vpkmerge_core::cubemap::export_texture_volume(
             &args.input,
             args.from_vpk.as_deref(),
@@ -4032,6 +4215,27 @@ fn run_cubemap(args: &CubemapCmd) -> Result<()> {
     Ok(())
 }
 
+fn run_decompile(args: &DecompileCmd) -> Result<()> {
+    let (bytes, name) = match (&args.vpk, &args.entry, &args.file) {
+        (Some(vpk), Some(entry), _) => (vpkmerge_core::read_vpk_entry(vpk, entry)?, entry.clone()),
+        (_, _, Some(file)) => (
+            std::fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+            file.to_string_lossy().into_owned(),
+        ),
+        _ => unreachable!("clap requires --vpk with --entry, or --file"),
+    };
+    let text = vpkmerge_core::decompile(&bytes, vpkmerge_core::format_name_for(&name))
+        .with_context(|| format!("decompiling {name}"))?;
+    match &args.out {
+        Some(out) => {
+            std::fs::write(out, &text).with_context(|| format!("writing {}", out.display()))?;
+            eprintln!("{name}: wrote {} ({} bytes)", out.display(), text.len());
+        }
+        None => print!("{text}"),
+    }
+    Ok(())
+}
+
 /// Build a custom icon/hero-card addon: for each `--set ENTRY=PNG`, splice the
 /// PNG (resized) into the template `.vtex_c` read from `--template-vpk`, then
 /// pack all results at their entry paths into one addon VPK.
@@ -5581,6 +5785,178 @@ fn run_vmat(args: &VmatCmd) -> Result<()> {
         report.materials_patched
     );
     Ok(())
+}
+
+fn run_schema(args: &SchemaCmd) -> Result<()> {
+    use std::fmt::Write as _;
+
+    use vpkmerge_core::schema::{count_by_kind, Schema};
+
+    let schema = match &args.schema {
+        Some(dir) => Schema::load(dir)?,
+        None => Schema::load_default()?,
+    };
+    let build = schema.build().unwrap_or("unknown");
+    match &args.command {
+        SchemaCommand::Check(a) => {
+            let (name, bytes) = match (&a.vpk, &a.entry, &a.file) {
+                (Some(vpk), Some(entry), _) => {
+                    (entry.clone(), vpkmerge_core::read_vpk_entry(vpk, entry)?)
+                }
+                (_, _, Some(file)) => (
+                    file.display().to_string(),
+                    std::fs::read(file).with_context(|| format!("reading {}", file.display()))?,
+                ),
+                _ => unreachable!("clap requires --vpk with --entry, or --file"),
+            };
+            let findings = schema
+                .validate_resource(&bytes)
+                .with_context(|| format!("checking {name}"))?;
+            if a.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "resource": name,
+                        "build": schema.build(),
+                        "findings": findings,
+                    }))
+                    .context("serializing JSON")?
+                );
+            } else if findings.is_empty() {
+                println!("{name}: no findings (schema build {build})");
+            } else {
+                for f in &findings {
+                    println!("{:<18}  {}  {}", f.kind.as_str(), f.path, f.detail);
+                }
+                let counts: Vec<String> = count_by_kind(&findings)
+                    .into_iter()
+                    .map(|(kind, n)| format!("{n} {}", kind.as_str()))
+                    .collect();
+                println!("{name}: {} (schema build {build})", counts.join(", "));
+            }
+            if !findings.is_empty() {
+                std::process::exit(1);
+            }
+        }
+        SchemaCommand::Describe(a) => {
+            let info = schema
+                .describe(&a.class)
+                .with_context(|| format!("no class {} in schema build {build}", a.class))?;
+            if a.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&info).context("serializing JSON")?
+                );
+                return Ok(());
+            }
+            println!("{}", info.name);
+            if !info.ancestors.is_empty() {
+                println!("  derives from {}", info.ancestors.join(" > "));
+            }
+            if !info.subclasses.is_empty() {
+                println!("  {} subclasses", info.subclasses.len());
+            }
+            let mut group = None;
+            for f in &info.fields {
+                if f.group != group {
+                    group.clone_from(&f.group);
+                    println!("  [{}]", group.as_deref().unwrap_or("-"));
+                }
+                let mut line = format!("    {:<40} {:<11}", f.name, f.kind);
+                if let Some(label) = &f.friendly_name {
+                    let _ = write!(line, " {label:?}");
+                }
+                if let Some(default) = &f.default {
+                    let default = default.to_string();
+                    if default.len() <= 40 {
+                        let _ = write!(line, " = {default}");
+                    }
+                }
+                if let Some(cond) = &f.hide_if {
+                    let _ = write!(line, "  (hidden if {cond})");
+                }
+                println!("{line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_recipe(args: &RecipeCmd) -> Result<()> {
+    use vpkmerge_core::recipe;
+    use vpkmerge_core::schema::Schema;
+
+    let schema = || match &args.schema {
+        Some(dir) => Schema::load(dir),
+        None => Schema::load_default(),
+    };
+    match &args.command {
+        RecipeCommand::Source(a) => {
+            let file = a
+                .file
+                .as_deref()
+                .unwrap_or_else(|| recipe::source_path(&a.entry));
+            let step = recipe::source(&a.vpk, &a.entry, &a.root, file)?;
+            recipe::append(&a.recipe, &step)?;
+            println!("{}", a.root.join(file).display());
+        }
+        RecipeCommand::Set(a) => {
+            let value = serde_json::from_str(&a.value)
+                .unwrap_or_else(|_| serde_json::Value::String(a.value.clone()));
+            let (step, change) = recipe::set(&schema()?, &a.root, &a.file, &a.path, &value)?;
+            if let Some(r) = &a.recipe {
+                recipe::append(r, &step)?;
+            }
+            println!("{}", serde_json::to_string(&change)?);
+        }
+        RecipeCommand::Show(a) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&recipe::show(&a.root, &a.file)?)?
+            );
+        }
+        RecipeCommand::Replay(a) => {
+            let recipes = a
+                .recipes
+                .iter()
+                .map(|p| recipe::read(p))
+                .collect::<Result<Vec<_>>>()?;
+            let out = recipe::replay(&schema()?, &recipes, &a.vpk, &a.root)?;
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            println!(
+                "{} sources, {} sets into {}",
+                out.sources,
+                out.sets,
+                a.root.display()
+            );
+            for d in &out.drift {
+                println!(
+                    "drift     {}  {}  recorded {}, game now {}",
+                    d.file,
+                    d.path,
+                    json_or_absent(d.recorded.as_ref()),
+                    json_or_absent(d.found.as_ref())
+                );
+            }
+            for o in &out.overrides {
+                println!(
+                    "override  {}  {}  {} replaced by {}",
+                    o.file,
+                    o.path,
+                    a.recipes[o.recipe].display(),
+                    a.recipes[o.by].display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_or_absent(v: Option<&serde_json::Value>) -> String {
+    v.map_or_else(|| "absent".to_owned(), ToString::to_string)
 }
 
 fn run_vdata_check(args: &VdataCheckCmd) -> Result<()> {

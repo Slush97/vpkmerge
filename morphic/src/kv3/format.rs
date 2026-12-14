@@ -59,6 +59,23 @@ impl Format {
             b[15]
         )
     }
+
+    /// Inverse of [`guid`](Self::guid).
+    #[must_use]
+    pub fn from_guid(text: &str) -> Option<Self> {
+        let hex: String = text.chars().filter(|c| *c != '-').collect();
+        if hex.len() != 32 || text.len() != 36 {
+            return None;
+        }
+        let mut raw = [0u8; 16];
+        for (i, byte) in raw.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+        }
+        raw[..4].reverse();
+        raw[4..6].reverse();
+        raw[6..8].reverse();
+        Some(Self(raw))
+    }
 }
 
 // Format names and wire-order GUIDs from ValveResourceFormat KV3IDLookup (MIT).

@@ -30,7 +30,8 @@ quick-xml = "0.39"
 # Rust soul-container import prep reads user GLB files directly, replacing the
 # Blender-only normalization/material extraction stage for compiler source trees.
 gltf = { version = "1", features = ["names"] }
-# `model export-scene` exports its independent models in parallel (morphic already pulls it in).
+# Per-texel skin recolor over 4096^2 albedos (`skin_recolor.rs`) and parallel
+# `model export-scene` exports. Already in the tree through morphic.
 rayon = "1"
 
 [target.'cfg(unix)'.dependencies]

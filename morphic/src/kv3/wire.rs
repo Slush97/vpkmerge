@@ -149,7 +149,7 @@ fn hint_of(n: &Node) -> (u8, Option<u8>, &Val) {
 /// # Errors
 /// Fails when a count or size overflows its wire field.
 pub fn encode_v5_like(value: &Value, template: &Document) -> Result<Vec<u8>, DecodeError> {
-    let root = shape(value, Some(hint_of(&template.root)));
+    let root = node_like(value, &template.root);
     encode_v5(&Document {
         format: template.format,
         strings: template.strings.clone(),
@@ -157,6 +157,13 @@ pub fn encode_v5_like(value: &Value, template: &Document) -> Result<Vec<u8>, Dec
     })
 }
 
+/// `value` as a node tree shaped like `template`, by the same path matching as
+/// [`encode_v5_like`]: an edit made on [`Node::to_value`] keeps the value flags
+/// (`resource:`) and numeric widths of everything it did not touch.
+#[must_use]
+pub fn node_like(value: &Value, template: &Node) -> Node {
+    shape(value, Some(hint_of(template)))
+}
 fn shape(v: &Value, hint: Hint) -> Node {
     if let Some((tag, flag, hval)) = hint {
         if let Some((tag, val)) = shape_as(v, tag, hval) {

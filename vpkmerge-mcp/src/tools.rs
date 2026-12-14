@@ -173,10 +173,13 @@ impl Engine {
             keep_addon: false,
             report_path: Some(report_path.clone()),
         };
-        let build = crate::sdk_guard::with_output_checks(&config, &game, &report_path, |guarded| {
-            sdk::build_resolved(guarded, &request)
-        })
-        .with_context(|| format!("compiler run retained at {}", run.display()))?;
+        let build = match sdk::build_resolved(&config, &request) {
+            Ok(build) => build,
+            Err(error) => {
+                return Err(retain_build_failure(&config, &report_path, error))
+                    .with_context(|| format!("compiler run retained at {}", run.display()));
+            }
+        };
         let report = build.compile_report;
         let summary = report
             .summary
@@ -201,6 +204,37 @@ pub struct SdkSync {
     #[schemars(with = "serde_json::Value")]
     pub report: vpkmerge_core::sdk::SyncReport,
     pub next_call: String,
+}
+
+fn retain_build_failure(
+    config: &vpkmerge_core::sdk::ResolvedSdkConfig,
+    report_path: &Path,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    use std::io::Write;
+    if let Some(log) = config.log_path.as_deref() {
+        if let Ok(mut file) = std::fs::File::create_new(log) {
+            let _ = writeln!(file, "{error:#}");
+        }
+    }
+    if std::fs::symlink_metadata(report_path).is_ok_and(|m| m.is_file()) {
+        if let Ok(raw) = std::fs::read(report_path) {
+            if let Ok(report) = serde_json::from_slice::<vpkmerge_core::sdk::CompileReport>(&raw) {
+                if !report.success() {
+                    let details = serde_json::to_string(&report).unwrap_or_default();
+                    return error.context(format!(
+                        "compile failed; log: {}; report: {}; diagnostics: {details}",
+                        report.log_path.display(),
+                        report_path.display(),
+                    ));
+                }
+            }
+        }
+    } else if let Ok(file) = std::fs::File::create_new(report_path) {
+        let _ =
+            serde_json::to_writer_pretty(file, &serde_json::json!({"error": format!("{error:#}")}));
+    }
+    error
 }
 
 fn validate_run_name(name: &str) -> Result<()> {

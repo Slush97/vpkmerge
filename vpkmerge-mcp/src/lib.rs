@@ -5,6 +5,5 @@ pub mod config;
 pub mod docs;
 pub mod grimoire;
 pub mod heroes;
-mod sdk_guard;
 pub mod server;
 pub mod tools;

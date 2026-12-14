@@ -19,12 +19,16 @@ import zlib
 from pathlib import Path
 
 
-DEFAULT_OUT = Path("/mnt/storage/deadlock-capture/studios")
-SDK = Path(os.getenv("CSDK_ROOT", "/mnt/storage/csdk13/Reduced_CSDK_13"))
-STEAM = Path(os.getenv("STEAM_ROOT", Path.home()/".local/share/Steam"))
-PROTON = STEAM/"steamapps/common/Proton - Experimental/proton"
-COMPAT_DATA_PATH = Path(os.getenv("RC_COMPAT_DATA_PATH") or os.getenv("STEAM_COMPAT_DATA_PATH")
-                        or "/mnt/storage/proton-csdk13-rc").absolute()
+CACHE_DIR = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "vpkmerge"
+DEFAULT_OUT = CACHE_DIR / "deadlock-capture/studios"
+SDK = Path(os.getenv("CSDK_ROOT") or Path.home() / "sdk/Reduced_CSDK_13").expanduser()
+STEAM = Path(os.getenv("STEAM_ROOT", Path.home() / ".local/share/Steam")).expanduser()
+PROTON = STEAM / "steamapps/common/Proton - Experimental/proton"
+COMPAT_DATA_PATH = Path(
+    os.getenv("RC_COMPAT_DATA_PATH")
+    or os.getenv("STEAM_COMPAT_DATA_PATH")
+    or CACHE_DIR / "rc-csdk13"
+).expanduser().absolute()
 ENV = dict(os.environ, STEAM_COMPAT_CLIENT_INSTALL_PATH=str(STEAM),
            STEAM_COMPAT_DATA_PATH=str(COMPAT_DATA_PATH), WINEDEBUG="-all")
 

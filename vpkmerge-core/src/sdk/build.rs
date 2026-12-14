@@ -75,7 +75,9 @@ fn visit_files(dir: &Path, visit: &mut impl FnMut(&Path) -> Result<()>) -> Resul
         let entry = entry?;
         let kind = entry.file_type()?;
         let path = entry.path();
-        if kind.is_dir() {
+        if kind.is_symlink() {
+            anyhow::bail!("symlink in file tree: {}", path.display());
+        } else if kind.is_dir() {
             visit_files(&path, visit)?;
         } else {
             ensure!(kind.is_file(), "not a regular file: {}", path.display());
@@ -106,6 +108,7 @@ struct BuildPaths {
     source: PathBuf,
     files: Vec<PathBuf>,
     report: Option<PathBuf>,
+    expected_game: PathBuf,
 }
 
 fn validate_build_paths(
@@ -204,10 +207,12 @@ fn validate_build_paths(
         files.push(path.strip_prefix(&source)?.to_owned());
         Ok(())
     })?;
+    let expected_game = root.join("game/citadel_addons").join(&game_name);
     Ok(BuildPaths {
         source,
         files,
         report,
+        expected_game,
     })
 }
 
@@ -243,6 +248,7 @@ pub fn build_resolved(config: &ResolvedSdkConfig, request: &BuildRequest) -> Res
         source,
         files,
         report,
+        expected_game,
     } = validate_build_paths(config, request, &addon_name)?;
     let content = fresh_addon(
         &config.root.join("content/citadel_addons"),
@@ -302,7 +308,7 @@ pub fn build_resolved(config: &ResolvedSdkConfig, request: &BuildRequest) -> Res
         }
         anyhow::bail!(message);
     }
-    let packed_files = pack_compiled_assets(game.path(), &request.out)?;
+    let packed_files = pack_compiled_assets(game.path(), &expected_game, &request.out)?;
     Ok(BuildReport {
         vpk: request.out.clone(),
         compiled_count: packed_files.len(),
@@ -313,13 +319,23 @@ pub fn build_resolved(config: &ResolvedSdkConfig, request: &BuildRequest) -> Res
     })
 }
 
-fn pack_compiled_assets(game: &Path, out: &Path) -> Result<Vec<String>> {
+fn pack_compiled_assets(game: &Path, expected_game: &Path, out: &Path) -> Result<Vec<String>> {
+    ensure!(
+        fs::symlink_metadata(game)?.file_type().is_dir()
+            && fs::canonicalize(game)? == expected_game,
+        "symlink output addon root: {}",
+        game.display()
+    );
     let mut packed_files = Vec::new();
     visit_files(game, &mut |path| {
         let relative = path
             .strip_prefix(game)?
             .to_str()
             .context("compiled path must be UTF-8")?;
+        ensure!(
+            !relative.contains(['\\', ':', '\n', '\r']),
+            "unsafe source filename: {relative}"
+        );
         if relative.ends_with("_c") {
             packed_files.push(relative.to_owned());
         }

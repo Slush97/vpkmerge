@@ -136,11 +136,13 @@ deadlock-capture-ability --hero chrono --studio dark --pitch 24 --yaw 44 --mod /
 
 Run `python3 tools/build_studios.py` from the repository root with CSDK 13,
 Proton and Pillow installed. Append `gray` or `dark` to build one preset.
-The default output is `/mnt/storage/deadlock-capture/studios`. Override it
-with `--out-dir` or set `DEADLOCK_CAPTURE_STUDIOS` for both build and capture.
-The builder locks `.vpkmerge-rc.lock` in the Proton prefix selected by
+The default output is `$XDG_CACHE_HOME/vpkmerge/deadlock-capture/studios`
+(`~/.cache/vpkmerge/deadlock-capture/studios`). Override it with `--out-dir`
+or set `DEADLOCK_CAPTURE_STUDIOS` for both build and capture. Set `CSDK_ROOT`
+to your unpacked CSDK 13 directory (default `~/sdk/Reduced_CSDK_13`). The
+builder locks `.vpkmerge-rc.lock` in the Proton prefix selected by
 `RC_COMPAT_DATA_PATH`, then `STEAM_COMPAT_DATA_PATH`, defaulting to
-`/mnt/storage/proton-csdk13-rc`.
+`$XDG_CACHE_HOME/vpkmerge/rc-csdk13`.
 
 Each preset needs both `studio_<preset>_dir.vpk`
 and `maps/capture_studio_<preset>.vpk`. The helper looks in `studios` beside

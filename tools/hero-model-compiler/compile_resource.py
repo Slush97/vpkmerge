@@ -31,12 +31,11 @@ def main() -> int:
 
     sdk_compile.validate_addon(args.addon)
     relative = sdk_compile.relative_path(args.content_rel)
-    csdk = args.csdk_root.expanduser().resolve()
+    csdk = sdk_compile.resolve_root(args)
     content_addon = csdk / "content" / "citadel_addons" / args.addon
     game_addon = csdk / "game" / "citadel_addons" / args.addon
     sdk_compile.check_staging(content_addon)
     sdk_compile.check_staging(game_addon)
-    sdk_compile.require_ready(args)
 
     dest = content_addon / relative
     dest.parent.mkdir(parents=True, exist_ok=True)

@@ -221,18 +221,19 @@ def main() -> int:
         raise SystemExit("--physics-from-donor / --distance-fields-from-donor need --donor-vpk")
 
     input_glb = args.input_glb.resolve()
-    csdk_root = args.csdk_root.expanduser().resolve()
+    model_rel = sdk_compile.relative_path(args.model_rel)
+    require_file(input_glb, "input GLB")
+    require_file(BLENDER_STAGE, "Blender stage script")
+    csdk_root = sdk_compile.resolve_root(
+        args,
+        require_ready_check=not args.stage_only and not args.finish_only,
+    )
     output = (args.output or (REPO_ROOT / "target" / f"{args.addon}_dir.vpk")).resolve()
     content_addon = csdk_root / "content" / "citadel_addons" / args.addon
     game_addon = csdk_root / "game" / "citadel_addons" / args.addon
     sdk_compile.check_staging(content_addon)
     sdk_compile.check_staging(game_addon)
-    source_dir = content_addon / sdk_compile.relative_path(args.model_rel)
-
-    require_file(input_glb, "input GLB")
-    require_file(BLENDER_STAGE, "Blender stage script")
-    if not args.stage_only and not args.finish_only:
-        sdk_compile.require_ready(args)
+    source_dir = content_addon / model_rel
 
     # --finish-only reuses the GUI-compiled game_addon (and the staged content
     # from a prior --stage-only run); never wipe them.

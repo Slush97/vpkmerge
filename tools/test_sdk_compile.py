@@ -35,17 +35,33 @@ from pathlib import Path
 argv = sys.argv[1:]
 def option(flag, default=None):
     return argv[argv.index(flag) + 1] if flag in argv else default
-root = Path(option("--csdk-root"))
+raw_root = (
+    option("--csdk-root")
+    or os.environ.get("CSDK_ROOT")
+    or os.environ.get("CSDK_NATIVE_ROOT")
+    or os.environ.get("SDK_TEST_DEFAULT_ROOT")
+    or "/mnt/storage/csdk-native"
+)
+root = Path(raw_root)
 layout = "native" if (root / "game/bin/win64").is_dir() else "legacy"
 prefix = option("--proton-prefix", os.environ.get("RC_COMPAT_DATA_PATH") or
                 os.environ.get("STEAM_COMPAT_DATA_PATH") or "/tmp/proton-csdk-rc")
 Path(os.environ["SDK_TEST_CALL"]).write_text(json.dumps({
-    "argv": argv, "prefix": prefix, "layout": layout}))
+    "argv": argv,
+    "prefix": prefix,
+    "layout": layout,
+    "cohort": option("--cohort"),
+    "sdk_config": option("--sdk-config"),
+}))
 if argv[1] == "status":
-    print(json.dumps({"ready": True, "layout": layout}))
+    print(json.dumps({"ready": True, "layout": layout, "config": {"root": str(root)}}))
     sys.exit(0)
 addon = argv[2]
-sources = argv[3:argv.index("--csdk-root")]
+sources = []
+for token in argv[3:]:
+    if token.startswith("--"):
+        break
+    sources.append(token)
 outputs = []
 for source in sources:
     rel = Path(source).relative_to(root / "content/citadel_addons" / addon)
@@ -106,14 +122,39 @@ class CompileBridgeTests(unittest.TestCase):
         source.write_text("source")
         return self.args("--csdk-root", str(sdk)), source
 
-    def test_defaults_and_root_precedence(self) -> None:
-        self.assertEqual(self.args().csdk_root, Path("/mnt/storage/csdk-native"))
-        self.assertEqual(self.args(hero=True).csdk_root, Path.home() / "csdk12/Reduced_CSDK_12")
-        with patch.dict(os.environ, {"CSDK_NATIVE_ROOT": "/native"}):
-            self.assertEqual(self.args(hero=True).csdk_root, Path("/native"))
-            with patch.dict(os.environ, {"CSDK_ROOT": "/root"}):
-                self.assertEqual(self.args().csdk_root, Path("/root"))
-                self.assertEqual(self.args("--csdk-root", "/explicit").csdk_root, Path("/explicit"))
+    def test_defaults_and_cohort_delegation(self) -> None:
+        self.assertIsNone(self.args().csdk_root)
+        self.assertIsNone(self.args(hero=True).csdk_root)
+        self.assertEqual(sdk_compile.options(self.args()), [])
+        self.assertEqual(sdk_compile.options(self.args(hero=True)), [])
+
+        cohort_args = self.args("--cohort", "csdk13", "--sdk-config", "/tmp/sdk.toml")
+        opts = sdk_compile.options(cohort_args)
+        self.assertEqual(opts, ["--cohort", "csdk13", "--sdk-config", "/tmp/sdk.toml"])
+
+        explicit = self.args("--csdk-root", "/explicit", "--retail-game-dir", "/retail")
+        self.assertEqual(explicit.csdk_root, Path("/explicit"))
+        self.assertEqual(
+            sdk_compile.options(explicit),
+            ["--csdk-root", "/explicit", "--retail-game-dir", "/retail"],
+        )
+
+        cohort_sdk = self.root / "cohort-sdk"
+        cohort_sdk.mkdir()
+        with patch.dict(os.environ, {"SDK_TEST_DEFAULT_ROOT": str(cohort_sdk)}):
+            resolved = sdk_compile.resolve_root(self.args("--cohort", "csdk13"))
+        self.assertEqual(resolved, cohort_sdk.resolve())
+        call = json.loads(self.call.read_text())
+        self.assertEqual(call["cohort"], "csdk13")
+        self.assertNotIn("--csdk-root", call["argv"])
+
+        # Explicit --csdk-root with require_ready_check=False skips invoking the CLI.
+        self.call.unlink()
+        self.assertEqual(
+            sdk_compile.resolve_root(self.args("--csdk-root", str(cohort_sdk)), require_ready_check=False),
+            cohort_sdk.resolve(),
+        )
+        self.assertFalse(self.call.exists())
 
     def test_binary_selection(self) -> None:
         self.assertEqual(sdk_compile.cli_command(), [str(self.binary)])
@@ -205,7 +246,7 @@ class CompileBridgeTests(unittest.TestCase):
         for wrapper in WRAPPERS:
             result = subprocess.run([sys.executable, str(TOOLS / wrapper), "--help"], capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
-            for flag in ("--csdk-root", "--proton", "--proton-prefix", "--steam-root"):
+            for flag in ("--cohort", "--sdk-config", "--csdk-root", "--proton", "--proton-prefix", "--steam-root", "--retail-game-dir"):
                 self.assertIn(flag, result.stdout)
         self.assertFalse(self.call.exists())
 
@@ -372,6 +413,77 @@ path("-con_logfile").write_text("1 compiled, 0 failed\\n")
         self.assertEqual(Path(str(launcher) + ".called").read_text(), "demo.v1")
         self.assertTrue(all(not (stage / "sentinel").exists() for stage in stages))
         self.assertEqual(output.read_text(), "packed")
+
+    def test_panorama_cohort_config_with_actual_sdk_cli(self) -> None:
+        binary = Path(os.environ.get("SDK_TEST_REAL_BIN", DEFAULT_REAL_BIN))
+        self.assertTrue(binary.is_file(), "build vpkmerge-cli before running this integration test")
+        module = load_wrapper(WRAPPERS[2])
+        sdk = self.root / "csdk13_cohort"
+        compiler = sdk / "game/bin/win64/resourcecompiler.exe"
+        compiler.parent.mkdir(parents=True)
+        compiler.write_text("fake")
+        (sdk / "csdkcfg.exe").write_text("fake")
+        (sdk / "content/citadel").mkdir(parents=True)
+        (sdk / "game/citadel/gameinfo.gi").parent.mkdir(parents=True)
+        (sdk / "game/citadel/gameinfo.gi").write_text("GameInfo {}\n")
+        (sdk / "game/citadel/steam.inf").write_text("ClientVersion=6836\nSourceRevision=11193655\n")
+        (sdk / "game/citadel/readonly_tools_asset_info.bin").write_bytes(b"fake")
+        (sdk / "game/citadel/pak01_dir.vpk").write_bytes(b"fake")
+        launcher = self.root / "fake proton"
+        launcher.write_text('''#!/usr/bin/env python3
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+def path(flag):
+    return Path(args[args.index(flag) + 1].removeprefix("Z:").replace(chr(92), "/"))
+for source in path("-filelist").read_text().splitlines():
+    source = source.removeprefix("Z:").replace(chr(92), "/")
+    output = Path(source.replace("/content/", "/game/") + "_c")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("fresh cohort output")
+path("-con_logfile").write_text("1 compiled, 0 failed\\n")
+''')
+        launcher.chmod(0o755)
+        config = self.root / "sdk.toml"
+        config.write_text(
+            'default = "csdk13"\n\n'
+            "[cohorts.csdk13]\n"
+            f'root = "{sdk}"\n'
+            f'proton = "{launcher}"\n'
+            f'compat_data_path = "{self.root / "prefix"}"\n'
+            f'steam_root = "{self.root / "steam"}"\n'
+        )
+        source = self.root / "input/panorama/test.vxml"
+        source.parent.mkdir(parents=True)
+        source.write_text("source")
+        output = self.root / "cohort.vpk"
+        argv = [
+            "panorama",
+            str(source.parent.parent),
+            "--addon",
+            "cohort_demo",
+            "--sdk-config",
+            str(config),
+            "--cohort",
+            "csdk13",
+            "--output",
+            str(output),
+            "--force",
+        ]
+
+        def pack(command: list[str], **kwargs: object) -> None:
+            self.assertIn("pack_tree", command)
+            self.assertEqual((Path(command[-2]) / "panorama/test.vxml_c").read_text(), "fresh cohort output")
+            Path(command[-1]).write_text("packed cohort")
+
+        with (
+            patch.dict(os.environ, {"VPKMERGE_BIN": str(binary)}),
+            patch.object(sys, "argv", argv),
+            patch.object(module, "run", side_effect=pack) as packed,
+        ):
+            self.assertEqual(module.main(), 0)
+        packed.assert_called_once()
+        self.assertEqual(output.read_text(), "packed cohort")
 
     def test_builders_invalid_addons_preserve_staging_under_force(self) -> None:
         sdk = self.root / "sdk"

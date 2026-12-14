@@ -74,15 +74,13 @@ def main() -> int:
 
     src = args.src.resolve()
     src_panorama = src / "panorama"
-    csdk_root = args.csdk_root.expanduser().resolve()
+    require_dir(src_panorama, "source panorama/ tree")
+    csdk_root = sdk_compile.resolve_root(args)
     output = (args.output or (REPO_ROOT / "target" / f"{args.addon}_dir.vpk")).resolve()
     content_addon = csdk_root / "content" / "citadel_addons" / args.addon
     game_addon = csdk_root / "game" / "citadel_addons" / args.addon
     sdk_compile.check_staging(content_addon)
     sdk_compile.check_staging(game_addon)
-
-    require_dir(src_panorama, "source panorama/ tree")
-    sdk_compile.require_ready(args)
 
     remove_staging(content_addon, force=args.force)
     remove_staging(game_addon, force=args.force)

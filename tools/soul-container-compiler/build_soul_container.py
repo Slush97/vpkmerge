@@ -113,17 +113,16 @@ def main() -> int:
     validate_addon_name(args.addon)
 
     input_glb = args.input_glb.resolve()
-    csdk_root = args.csdk_root.expanduser().resolve()
+    model_rel = sdk_compile.relative_path(args.model_rel)
+    require_file(input_glb, "input GLB")
+    require_file(BLENDER_STAGE, "Blender stage script")
+    csdk_root = sdk_compile.resolve_root(args)
     output = (args.output or (REPO_ROOT / "target" / f"{args.addon}_dir.vpk")).resolve()
     content_addon = csdk_root / "content" / "citadel_addons" / args.addon
     game_addon = csdk_root / "game" / "citadel_addons" / args.addon
     sdk_compile.check_staging(content_addon)
     sdk_compile.check_staging(game_addon)
-    source_dir = content_addon / sdk_compile.relative_path(args.model_rel)
-
-    require_file(input_glb, "input GLB")
-    require_file(BLENDER_STAGE, "Blender stage script")
-    sdk_compile.require_ready(args)
+    source_dir = content_addon / model_rel
 
     remove_staging(content_addon, force=args.force)
     remove_staging(game_addon, force=args.force)

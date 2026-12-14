@@ -16,10 +16,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def add_arguments(parser: argparse.ArgumentParser, *, hero: bool = False) -> None:
-    fallback = Path.home() / "csdk12/Reduced_CSDK_12" if hero else Path("/mnt/storage/csdk-native")
-    root = os.environ.get("CSDK_ROOT") or os.environ.get("CSDK_NATIVE_ROOT") or fallback
-    parser.add_argument("--csdk-root", type=Path, default=Path(root))
-    for flag in ("proton", "proton-prefix", "steam-root"):
+    _ = hero  # Cohort and default SDK root resolution live in `vpkmerge sdk`.
+    parser.add_argument(
+        "--cohort",
+        default=None,
+        help="Named cohort from ~/.config/vpkmerge/sdk.toml (also VPKMERGE_SDK_COHORT)",
+    )
+    parser.add_argument(
+        "--sdk-config",
+        type=Path,
+        default=None,
+        help="Override SDK config file path (also VPKMERGE_SDK_CONFIG)",
+    )
+    for flag in ("csdk-root", "proton", "proton-prefix", "steam-root", "retail-game-dir"):
         parser.add_argument(f"--{flag}", type=Path, default=None)
 
 
@@ -36,8 +45,11 @@ def cli_command() -> list[str]:
 
 def options(args: argparse.Namespace) -> list[str]:
     result = []
-    for flag in ("csdk-root", "proton", "proton-prefix", "steam-root"):
-        value = getattr(args, flag.replace("-", "_"))
+    cohort = getattr(args, "cohort", None)
+    if cohort is not None:
+        result.extend(["--cohort", str(cohort)])
+    for flag in ("sdk-config", "csdk-root", "proton", "proton-prefix", "steam-root", "retail-game-dir"):
+        value = getattr(args, flag.replace("-", "_"), None)
         if value is not None:
             result.extend([f"--{flag}", str(value.expanduser().absolute())])
     return result
@@ -63,10 +75,25 @@ def invoke(arguments: list[str]) -> dict[str, Any]:
     return report
 
 
-def require_ready(args: argparse.Namespace) -> None:
+def require_ready(args: argparse.Namespace) -> dict[str, Any]:
     report = invoke(["status", *options(args)])
     if not report.get("ready"):
         raise SystemExit(f"SDK is not ready: {json.dumps(report)}")
+    return report
+
+
+def resolve_root(args: argparse.Namespace, *, require_ready_check: bool = True) -> Path:
+    explicit_root = getattr(args, "csdk_root", None)
+    if not require_ready_check and explicit_root is not None:
+        return explicit_root.expanduser().resolve()
+    report = require_ready(args) if require_ready_check else invoke(["status", *options(args)])
+    config = report.get("config")
+    root = config.get("root") if isinstance(config, dict) else None
+    if not isinstance(root, str) or not root:
+        if explicit_root is not None:
+            return explicit_root.expanduser().resolve()
+        raise SystemExit(f"SDK status report missing config.root: {json.dumps(report)}")
+    return Path(root).expanduser().resolve()
 
 
 def compile_assets(args: argparse.Namespace, sources: list[Path], *, extra_args: tuple[str, ...] = ()) -> dict[str, Any]:

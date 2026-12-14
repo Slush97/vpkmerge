@@ -111,18 +111,12 @@ struct BuildPaths {
     expected_game: PathBuf,
 }
 
-fn validate_build_paths(
-    config: &ResolvedSdkConfig,
-    request: &BuildRequest,
-    addon_name: &str,
-) -> Result<BuildPaths> {
-    validate_addon(addon_name)?;
+fn validate_source(request: &BuildRequest, retail: &Path) -> Result<PathBuf> {
     let source = fs::canonicalize(&request.source_dir)
         .with_context(|| format!("resolve source directory {}", request.source_dir.display()))?;
     ensure!(source.is_dir(), "source must be a directory");
-    let retail = resolved_destination(&config.retail_game_dir)?;
     ensure!(
-        !source.starts_with(&retail) && !retail.starts_with(&source),
+        !source.starts_with(retail) && !retail.starts_with(&source),
         "source tree overlaps retail game directory"
     );
     for path in &request.sources {
@@ -136,6 +130,17 @@ fn validate_build_paths(
             path.display()
         );
     }
+    Ok(source)
+}
+
+fn validate_build_paths(
+    config: &ResolvedSdkConfig,
+    request: &BuildRequest,
+    addon_name: &str,
+) -> Result<BuildPaths> {
+    validate_addon(addon_name)?;
+    let retail = resolved_destination(&config.retail_game_dir)?;
+    let source = validate_source(request, &retail)?;
     let root = fs::canonicalize(&config.root)?;
     ensure!(
         request
@@ -143,6 +148,10 @@ fn validate_build_paths(
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("vpk")),
         "output must be a .vpk path"
+    );
+    ensure!(
+        !fs::symlink_metadata(&request.out).is_ok_and(|m| !m.is_file()),
+        "VPK output must be a regular file"
     );
     let out = resolved_destination(&std::env::current_dir()?.join(&request.out))?;
     ensure!(
@@ -187,6 +196,18 @@ fn validate_build_paths(
                 "report must be a regular file"
             );
             let report = resolved_destination(&path)?;
+            for protected in [
+                config.proton.clone(),
+                root.join("game/bin/win64/resourcecompiler.exe"),
+                root.join("game/bin_tools/win64/resourcecompiler.exe"),
+                config.compat_data_path.join(".vpkmerge-rc.lock"),
+            ] {
+                ensure!(
+                    report != resolved_destination(&protected)?,
+                    "report path conflicts with {}",
+                    protected.display()
+                );
+            }
             ensure!(
                 !report.starts_with(&source)
                     && !report.starts_with(&retail)
@@ -352,6 +373,14 @@ fn pack_compiled_assets(game: &Path, expected_game: &Path, out: &Path) -> Result
         .zip(&data)
         .map(|(p, bytes)| (p.as_str(), bytes.as_slice()))
         .collect::<Vec<_>>();
-    crate::pack(&files, out)?;
+    let parent = out.parent().context("VPK output parent")?;
+    fs::create_dir_all(parent)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".vpkmerge_tmp_")
+        .suffix(".vpk")
+        .tempfile_in(parent)?;
+    crate::pack(&files, temp.path())?;
+    temp.persist(out)
+        .with_context(|| format!("saving {}", out.display()))?;
     Ok(packed_files)
 }

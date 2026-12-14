@@ -148,14 +148,6 @@ pub(super) fn prepare_compile(
         .iter()
         .map(|p| expected_output(config, &request.addon, p))
         .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        outputs
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            == outputs.len(),
-        "sources have conflicting compiled output paths"
-    );
     let source_real = sources
         .iter()
         .map(fs::canonicalize)
@@ -164,15 +156,21 @@ pub(super) fn prepare_compile(
     let output_root = root_real
         .join("game/citadel_addons")
         .join(request.addon.to_lowercase());
+    let mut destinations = std::collections::BTreeSet::new();
     for output in &outputs {
+        let destination = resolved_destination(output)?;
         ensure!(
-            resolved_destination(output)?.starts_with(&output_root),
+            destination.starts_with(&output_root),
             "output escapes stage addon: {}",
             output.display()
         );
         ensure!(
-            !source_real.contains(&resolved_destination(output)?),
+            !source_real.contains(&destination),
             "output conflicts with source"
+        );
+        ensure!(
+            destinations.insert(destination),
+            "sources have conflicting compiled output paths"
         );
         ensure!(
             !fs::symlink_metadata(output).is_ok_and(|m| !m.is_file()),
@@ -217,8 +215,64 @@ pub(super) fn resource_extension(ext: &str) -> &str {
     }
 }
 
-// Keep separate state per object so fields can appear in either order, even
-// with nested objects between them. Skip quoted text and comments as units.
+#[derive(Clone, Copy)]
+enum Token<'a> {
+    Open,
+    Close,
+    Equals,
+    Word(&'a str),
+    String(&'a str),
+    Other,
+}
+
+fn next_token<'a>(rest: &mut &'a str) -> Option<Token<'a>> {
+    loop {
+        *rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("//") {
+            *rest = comment.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            *rest = comment.split_once("*/")?.1;
+        } else {
+            break;
+        }
+    }
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '"' {
+        let delimiter = if rest.starts_with("\"\"\"") {
+            "\"\"\""
+        } else {
+            "\""
+        };
+        let body = &rest[delimiter.len()..];
+        let mut chars = body.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == '"' && body[i..].starts_with(delimiter) {
+                *rest = &body[i + delimiter.len()..];
+                return Some(Token::String(&body[..i]));
+            }
+        }
+        return None;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if word(first) {
+        let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+        let (value, tail) = rest.split_at(end);
+        *rest = tail;
+        return Some(Token::Word(value));
+    }
+    *rest = chars.as_str();
+    Some(match first {
+        '{' => Token::Open,
+        '}' => Token::Close,
+        '=' => Token::Equals,
+        _ => Token::Other,
+    })
+}
+
+// Recognize key = "value" without consuming braces belonging to nested objects.
 fn cloth_proxies_named(mut rest: &str) -> bool {
     #[derive(Default)]
     struct Block {
@@ -226,74 +280,32 @@ fn cloth_proxies_named(mut rest: &str) -> bool {
         named: bool,
     }
     let mut stack = Vec::new();
-    while let Some(c) = rest.chars().next() {
-        let token = rest;
-        rest = &rest[c.len_utf8()..];
-        match c {
-            '{' => stack.push(Block::default()),
-            '}' => {
+    let mut previous = (Token::Other, Token::Other);
+    while let Some(token) = next_token(&mut rest) {
+        match token {
+            Token::Open => stack.push(Block::default()),
+            Token::Close => {
                 if stack.pop().is_some_and(|b| b.proxy && !b.named) {
                     return false;
                 }
             }
-            '/' if rest.starts_with('/') => {
-                rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
-            }
-            '/' if rest.starts_with('*') => {
-                rest = rest[1..].split_once("*/").map_or("", |(_, tail)| tail);
-            }
-            '"' => {
-                quoted_value(&mut rest);
-            }
-            '_' | 'a'..='z' | 'A'..='Z' | '0'..='9' => {
-                let end = rest
-                    .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                    .unwrap_or(rest.len());
-                let key = &token[..=end];
-                rest = &rest[end..];
-                let Some(block) = stack.last_mut() else {
-                    continue;
-                };
-                let Some(value) = rest
-                    .trim_start()
-                    .strip_prefix('=')
-                    .and_then(|v| v.trim_start().strip_prefix('"'))
-                else {
-                    continue;
-                };
-                rest = value;
-                let Some(value) = quoted_value(&mut rest) else {
-                    continue;
-                };
-                match key {
-                    "_class" => block.proxy = value == "ClothProxyMeshFile",
-                    "name" => block.named = !value.trim().is_empty(),
-                    _ => {}
+            Token::String(value) => {
+                if let (Token::Word(key) | Token::String(key), Token::Equals, Some(block)) =
+                    (previous.0, previous.1, stack.last_mut())
+                {
+                    match key {
+                        "_class" => block.proxy = value == "ClothProxyMeshFile",
+                        "name" => block.named = !value.trim().is_empty(),
+                        _ => {}
+                    }
                 }
             }
             _ => {}
         }
+        previous = (previous.1, token);
     }
-    true
-}
-
-fn quoted_value<'a>(rest: &mut &'a str) -> Option<&'a str> {
-    let mut chars = rest.char_indices();
-    while let Some((index, c)) = chars.next() {
-        match c {
-            '\\' => {
-                chars.next();
-            }
-            '"' => {
-                let value = &rest[..index];
-                *rest = chars.as_str();
-                return Some(value);
-            }
-            _ => {}
-        }
-    }
-    *rest = "";
-    None
+    // A partial string or block comment leaves input unconsumed.
+    rest.is_empty() && !stack.iter().any(|block| block.proxy)
 }
 
 #[cfg(test)]
@@ -312,5 +324,42 @@ mod tests {
         assert!(!cloth_proxies_named(
             r#"{ _class = "ClothProxyMeshFile" child = { name = "child" } }"#
         ));
+    }
+    #[test]
+    fn quoted_keys_comments_and_escapes() {
+        assert!(!cloth_proxies_named(
+            r#"{ "_class" = /* comment */ "ClothProxyMeshFile" }"#
+        ));
+        assert!(cloth_proxies_named(
+            r#"{ _class = /* comment */ "ClothProxyMeshFile"
+            "name" // field
+            = /* comment */ "cape" }"#
+        ));
+        assert!(cloth_proxies_named(
+            r#"{ _class = "ClothProxyMeshFile" name = "a\"}b\\" }"#
+        ));
+    }
+
+    #[test]
+    fn multiline_text_cannot_name_or_close_a_proxy() {
+        assert!(!cloth_proxies_named(
+            r#"{ _class = "ClothProxyMeshFile" text = """
+            name = "fake"
+            }
+            """ }"#
+        ));
+    }
+
+    #[test]
+    fn rejects_unclosed_proxies_even_when_named() {
+        for text in [
+            r#"{ _class = "ClothProxyMeshFile"#,
+            r#"{ _class = "ClothProxyMeshFile" "#,
+            r#"{ _class = "ClothProxyMeshFile" name = "cape" "#,
+            r#"{ _class = "ClothProxyMeshFile" name = "cape }"#,
+            r#"{ _class = "ClothProxyMeshFile" name = "cape" /* }"#,
+        ] {
+            assert!(!cloth_proxies_named(text));
+        }
     }
 }

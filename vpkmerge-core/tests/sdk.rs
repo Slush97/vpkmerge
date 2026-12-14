@@ -72,7 +72,7 @@ if [[ $mode != stale ]]; then
     while IFS= read -r source; do
         source=${source%$'\r'}; source=${source#Z:}; source=${source//\\//}
         out=${source/\/content\//\/game\/}
-        case "${out,,}" in
+        case "$(printf '%s' "$out" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
             *.wav|*.mp3) out=${out%.*}.vsnd;;
             *.css) out=${out%.*}.vcss;;
             *.xml) out=${out%.*}.vxml;;
@@ -80,6 +80,9 @@ if [[ $mode != stale ]]; then
         out=${out}_c
         mkdir -p "${out%/*}"
         printf 'new compiled output\n' > "$out"
+        if [[ $mode == badpack ]]; then
+            printf 'invalid path' > "${out%/*}/bad:name.vtex_c"
+        fi
         if [[ $mode == dependencies ]]; then
             printf 'texture' > "${out%/*}/extra.vtex_c"
             printf 'noise' > "${out%/*}/compiler.log"
@@ -981,7 +984,7 @@ fn build_cleans_up_after_compiler_and_pack_failures() {
     fixture.mode("success");
     fs::create_dir_all(&request.out).unwrap();
     let err = sdk::build_resolved(&fixture.config, &request).unwrap_err();
-    assert!(err.to_string().contains("saving"));
+    assert!(err.to_string().contains("regular file"));
     fixture.assert_removed("oneshot");
 }
 
@@ -1146,7 +1149,7 @@ fn only_default_logs_and_filelists_are_pruned() {
             fixture.config.log_path = Some(dir.join("rc_custom.log"));
         }
         for i in 0..45 {
-            for name in [format!("rc_{i}.log"), format!("rc_sources_{i}.txt")] {
+            for name in [format!("rc_123_{i}.log"), format!("rc_sources_{i:06}.txt")] {
                 let path = dir.join(name);
                 put(&path, "old");
                 fs::File::open(path)
@@ -1164,9 +1167,12 @@ fn only_default_logs_and_filelists_are_pruned() {
             if custom { 93 } else { 81 }
         );
         for i in 0..45 {
-            assert_eq!(dir.join(format!("rc_{i}.log")).exists(), custom || i >= 6);
             assert_eq!(
-                dir.join(format!("rc_sources_{i}.txt")).exists(),
+                dir.join(format!("rc_123_{i}.log")).exists(),
+                custom || i >= 6
+            );
+            assert_eq!(
+                dir.join(format!("rc_sources_{i:06}.txt")).exists(),
                 custom || i >= 6
             );
         }
@@ -1214,6 +1220,16 @@ fn report_cannot_overwrite_build_paths() {
     let alias = fixture.temp.path().join("alias");
     symlink(&request.source_dir, &alias).unwrap();
     for path in [
+        fixture.config.proton.clone(),
+        fixture
+            .config
+            .root
+            .join("game/bin/win64/resourcecompiler.exe"),
+        fixture
+            .config
+            .root
+            .join("game/bin_tools/win64/resourcecompiler.exe"),
+        fixture.config.compat_data_path.join(".vpkmerge-rc.lock"),
         alias.join("models/hat.vmdl"),
         request.source_dir.join("report.json"),
         fixture.config.retail_game_dir.join("report.json"),
@@ -1234,4 +1250,83 @@ fn report_cannot_overwrite_build_paths() {
             .contains("report"));
     }
     assert!(!fixture.temp.path().join("fake proton.args").exists());
+}
+
+#[test]
+fn build_replaces_hard_link_and_preserves_valid_vpk_on_pack_failure() {
+    let fixture = Fixture::new(false);
+    let request = fixture.build_request();
+    let original = fixture.temp.path().join("original");
+    put(&original, "keep");
+    fs::create_dir_all(request.out.parent().unwrap()).unwrap();
+    fs::hard_link(&original, &request.out).unwrap();
+    sdk::build_resolved(&fixture.config, &request).unwrap();
+    assert_eq!(fs::read(&original).unwrap(), b"keep");
+    vpkmerge_core::inspect(&request.out).unwrap();
+    let valid = fs::read(&request.out).unwrap();
+    fixture.mode("badpack");
+    let error = sdk::build_resolved(&fixture.config, &request).unwrap_err();
+    assert!(error.to_string().contains("unsafe source filename"));
+    assert_eq!(fs::read(&request.out).unwrap(), valid);
+
+    fs::remove_file(&request.out).unwrap();
+    symlink(&original, &request.out).unwrap();
+    assert!(sdk::build_resolved(&fixture.config, &request)
+        .unwrap_err()
+        .to_string()
+        .contains("regular file"));
+    assert_eq!(fs::read(&original).unwrap(), b"keep");
+}
+
+#[test]
+fn sync_rejects_symlinked_citadel_before_enabling_asset_info() {
+    let fixture = Fixture::new(true);
+    let game = fixture.config.root.join("game");
+    let outside = fixture.temp.path().join("external");
+    fs::rename(game.join("citadel"), &outside).unwrap();
+    symlink(&outside, game.join("citadel")).unwrap();
+    put(
+        &outside.join("readonly_tools_asset_info.binOFF"),
+        "original",
+    );
+    fs::create_dir(game.join("core")).unwrap();
+    fs::create_dir(fixture.config.retail_game_dir.join("core")).unwrap();
+    let error = sdk::sync_resolved(&fixture.config).unwrap_err();
+    assert!(error.to_string().contains("symlinked stage"));
+    assert!(!outside.join("readonly_tools_asset_info.bin").exists());
+}
+
+#[test]
+fn internal_output_aliases_conflict_before_launch() {
+    let fixture = Fixture::new(false);
+    let mut request = fixture.request();
+    let alias = fixture
+        .config
+        .root
+        .join("content/citadel_addons/demo/alias/my file.vxml");
+    put(&alias, "second source");
+    request.sources.push(alias);
+    let addon = fixture.config.root.join("game/citadel_addons/demo");
+    fs::create_dir_all(addon.join("panorama/layout")).unwrap();
+    symlink(addon.join("panorama/layout"), addon.join("alias")).unwrap();
+    let error = sdk::compile_resolved(&fixture.config, &request).unwrap_err();
+    assert!(error.to_string().contains("conflicting compiled output"));
+    assert!(!fixture.temp.path().join("fake proton.args").exists());
+}
+
+#[test]
+fn repeated_default_runs_preserve_custom_logs_and_lists() {
+    let fixture = Fixture::new(false);
+    let dir = fixture.config.root.join("game/citadel/logs");
+    let custom = [dir.join("rc_custom.log"), dir.join("rc_sources_manual.txt")];
+    for path in &custom {
+        put(path, "keep");
+    }
+    for _ in 0..42 {
+        sdk::compile_resolved(&fixture.config, &fixture.request()).unwrap();
+    }
+    for path in custom {
+        assert_eq!(fs::read(path).unwrap(), b"keep");
+    }
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 82);
 }

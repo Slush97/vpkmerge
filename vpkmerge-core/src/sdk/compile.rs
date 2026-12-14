@@ -275,12 +275,22 @@ fn prune_logs(dir: &Path) -> Result<()> {
         }
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let files = if name.starts_with("rc_")
-            && Path::new(name).extension().is_some_and(|ext| ext == "log")
+        // "manual" also fits tempfile's six-character random suffix.
+        if name.eq_ignore_ascii_case("rc_sources_manual.txt") {
+            continue;
+        }
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        let files = if name
+            .strip_prefix("rc_")
+            .and_then(|s| s.strip_suffix(".log"))
+            .and_then(|s| s.split_once('_'))
+            .is_some_and(|(pid, time)| digits(pid) && digits(time))
         {
             &mut logs
-        } else if name.starts_with("rc_sources_")
-            && Path::new(name).extension().is_some_and(|ext| ext == "txt")
+        } else if name
+            .strip_prefix("rc_sources_")
+            .and_then(|s| s.strip_suffix(".txt"))
+            .is_some_and(|id| id.len() == 6 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
         {
             &mut lists
         } else {

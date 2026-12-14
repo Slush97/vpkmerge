@@ -16,6 +16,8 @@ pub struct Config {
     pub staging: PathBuf,
     /// Extra markdown directories for the docs tools (`VPKMERGE_DOCS_DIRS`).
     pub docs_dirs: Vec<PathBuf>,
+    pub capture_script: PathBuf,
+    pub capture_timeout: std::time::Duration,
     /// SDK paths are server configuration, never caller-selected write roots.
     pub sdk: vpkmerge_core::sdk::SdkConfig,
 }
@@ -25,6 +27,14 @@ impl Config {
     pub fn from_env() -> Self {
         Self {
             pak: discover_pak(),
+            capture_script: capture_script(),
+            capture_timeout: std::time::Duration::from_secs(
+                std::env::var("VPKMERGE_CAPTURE_TIMEOUT_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(180),
+            ),
             sdk: vpkmerge_core::sdk::SdkConfig::default(),
             staging: env_path("VPKMERGE_STAGING_DIR").unwrap_or_else(default_staging),
             docs_dirs: std::env::var_os("VPKMERGE_DOCS_DIRS")
@@ -37,6 +47,8 @@ impl Config {
     #[must_use]
     pub fn new(pak: Option<PathBuf>, staging: PathBuf) -> Self {
         Self {
+            capture_script: "deadlock-capture-ability".into(),
+            capture_timeout: std::time::Duration::from_mins(3),
             pak: pak.ok_or_else(|| NOT_FOUND.to_owned()),
             sdk: vpkmerge_core::sdk::SdkConfig::default(),
             staging,
@@ -69,6 +81,38 @@ fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+fn capture_script() -> PathBuf {
+    if let Some(path) = env_path("VPKMERGE_CAPTURE_SCRIPT") {
+        return path;
+    }
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("tools/ability_capture.py")));
+    if let Some(path) = sibling.filter(|path| path.is_file()) {
+        return path;
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("deadlock-capture-ability");
+            if !candidate.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if !candidate
+                    .metadata()
+                    .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                {
+                    continue;
+                }
+            }
+            return candidate;
+        }
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/ability_capture.py")
 }
 
 fn discover_pak() -> std::result::Result<PathBuf, String> {

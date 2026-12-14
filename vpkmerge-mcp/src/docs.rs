@@ -23,6 +23,7 @@ const EMBEDDED: &[(&str, &str)] = embedded! {
     "guides/textures-materials.md" => "docs/deadlock-modding/textures-materials.md",
     "guides/models-animation.md" => "docs/deadlock-modding/models-animation.md",
     "guides/particles-vfx.md" => "docs/deadlock-modding/particles-vfx.md",
+    "guides/csdk13-vfx-workflow.md" => "docs/deadlock-modding/csdk13-vfx-workflow.md",
     "guides/audio-soundevents.md" => "docs/deadlock-modding/audio-soundevents.md",
     "guides/hero-identifiers.md" => "docs/deadlock-modding/hero-identifiers.md",
     "guides/testing-debugging.md" => "docs/deadlock-modding/testing-debugging.md",

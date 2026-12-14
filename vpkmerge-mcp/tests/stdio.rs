@@ -32,6 +32,7 @@ impl Host {
             .env("STEAM_ROOT", home.join("steam"))
             .env("RC_COMPAT_DATA_PATH", home.join("prefix"))
             .env("VPKMERGE_CAPTURE_TIMEOUT_SECS", "1")
+            .env("VPKMERGE_CAPTURE_KILL_GRACE_MS", "2000")
             .env("VPKMERGE_CAPTURE_SCRIPT", home.join("fake_capture.py"))
             .env("HOME", home)
             .env("VPKMERGE_STAGING_DIR", home.join("staging"))
@@ -468,6 +469,37 @@ fn capture_timeout_leaves_server_responsive() {
     );
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
     assert!(host.request("tools/list", &json!({}))["tools"].is_array());
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_timeout_waits_for_detached_child_cleanup() {
+    let home = tempfile::tempdir().unwrap();
+    let mut host = Host::start(home.path());
+    std::fs::write(
+        home.path().join("fake_capture.py"),
+        r#"import pathlib, signal, subprocess, time
+child = subprocess.Popen(["sleep", "15"], start_new_session=True)
+def cleanup(*_):
+    time.sleep(0.3)
+    child.terminate()
+    assert child.wait(timeout=1) == -signal.SIGTERM
+    (pathlib.Path.home() / "reaped").touch()
+    raise SystemExit
+signal.signal(signal.SIGINT, cleanup)
+signal.pause()
+"#,
+    )
+    .unwrap();
+    let result = host.call(
+        "capture_ability",
+        &json!({"hero":"chrono","name":"detached"}),
+    );
+    assert!(
+        result.to_string().contains("timed out after 1s"),
+        "{result}"
+    );
+    assert!(home.path().join("reaped").is_file());
 }
 
 #[cfg(unix)]

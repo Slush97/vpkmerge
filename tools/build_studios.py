@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -23,7 +24,7 @@ CACHE_DIR = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "vpkme
 DEFAULT_OUT = CACHE_DIR / "deadlock-capture/studios"
 SDK = Path(os.getenv("CSDK_ROOT") or Path.home() / "sdk/Reduced_CSDK_13").expanduser()
 STEAM = Path(os.getenv("STEAM_ROOT", Path.home() / ".local/share/Steam")).expanduser()
-PROTON = STEAM / "steamapps/common/Proton - Experimental/proton"
+PROTON = Path(os.getenv("PROTON") or STEAM / "steamapps/common/Proton - Experimental/proton").expanduser()
 COMPAT_DATA_PATH = Path(
     os.getenv("RC_COMPAT_DATA_PATH")
     or os.getenv("STEAM_COMPAT_DATA_PATH")
@@ -49,8 +50,22 @@ def prefix_lock(prefix):
 
 def run(out_dir, tool, *args):
     with prefix_lock(COMPAT_DATA_PATH):
-        subprocess.run([PROTON, "run", win(SDK/f"game/bin/win64/{tool}.exe"), *args],
-                       env=ENV, cwd=out_dir, check=True, timeout=150)
+        cmd = [PROTON, "run", win(SDK/f"game/bin/win64/{tool}.exe"), *args]
+        proc = subprocess.Popen(cmd, env=ENV, cwd=out_dir, start_new_session=True)
+        try:
+            status = proc.wait(timeout=150)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=3)
+            # The launcher can exit before its compiler children.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise
+        if status:
+            raise subprocess.CalledProcessError(status, cmd)
 
 
 def required_replace(text, old, new):
@@ -69,7 +84,7 @@ def room(src, name, factor):
     head, count = re.subn(r'"(-?)448 (-?)480 (-?)224"', r'"\g<1>1152 \g<2>1152 \g<3>384"', head)
     if not count:
         raise RuntimeError("volumetric_test.vmap missing expected room bounds")
-    head = head.replace('"0 96 224"', '"0 0 384"')
+    head = required_replace(head, '"0 96 224"', '"0 0 384"')
     entities = []
     def entity(cls, pos, **props):
         i = 100 + len(entities)
@@ -78,7 +93,10 @@ def room(src, name, factor):
         node = re.sub(r'"referenceID" "uint64" "[^"]+"', f'"referenceID" "uint64" "0x{i:016x}"', node)
         node = re.sub(r'"origin" "vector3" "[^"]+"', f'"origin" "vector3" "{pos}"', node)
         kv = '\n\t\t\t\t\t'.join(f'"{k}" "string" "{v}"' for k,v in dict(classname=cls, **props).items())
-        entities.append(re.sub(r'"classname".*?(?=\n\t\t\t\t})', kv, node, flags=re.S))
+        updated = re.sub(r'"classname".*?(?=\n\t\t\t\t})', kv, node, flags=re.S)
+        if updated == node:
+            raise RuntimeError("volumetric_test.vmap missing expected classname substitution")
+        entities.append(updated)
     for team, x in [(2,0),(3,320)]:
         for initial in (0,1):
             entity("info_team_spawn", f"{x} {initial*160} 4", teamnumber=team, initialspawn=initial, lanenum=0)

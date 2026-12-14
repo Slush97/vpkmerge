@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import fcntl
 import glob
+import hashlib
 import json
 import math
 import os
@@ -43,28 +44,23 @@ def steam_app(steam, relative):
     return next((path for path in paths if path.exists()), paths[0])
 
 
-def capture_paths(storage=Path("/mnt/storage")):
+def capture_paths():
     cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "vpkmerge/deadlock-capture"
+    return (Path(os.getenv("DEADLOCK_CAPTURE_STAGE") or cache / "game").expanduser(),
+            Path(os.getenv("DEADLOCK_CAPTURE_PREFIX") or cache / "prefix").expanduser())
 
-    def choose(key, preferred, fallback):
-        if override := os.getenv(key):
-            return Path(override).expanduser()
-        if storage.is_dir():
-            for parent in (preferred, *preferred.parents):
-                if parent.exists():
-                    if parent.is_dir() and os.access(parent, os.W_OK | os.X_OK):
-                        return preferred
-                    break
-        return cache / fallback
 
-    return (choose("DEADLOCK_CAPTURE_STAGE", storage / "deadlock-capture/game", "game"),
-            choose("DEADLOCK_CAPTURE_PREFIX", storage / "proton-deadlock-capture", "prefix"))
+def runtime_dir(stage: Path) -> Path:
+    stage = stage.resolve()
+    digest = hashlib.sha256(os.fsencode(stage)).hexdigest()[:12]
+    return stage.parent / f".capture-runtime-{digest}"
 
 
 @contextlib.contextmanager
 def capture_lock(stage):
-    stage.mkdir(parents=True, exist_ok=True)
-    with (stage / ".capture.lock").open("a") as lock:
+    runtime = runtime_dir(stage)
+    runtime.mkdir(parents=True, exist_ok=True)
+    with (runtime / ".capture.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -119,6 +115,7 @@ def validate_stage(retail, stage):
         raise ValueError("Retail and stage directories must be separate")
 
 
+STAGE_MARKER = ".vpkmerge-capture-stage"
 STAGE_LOCAL = {"addons", "screenshots", "logs", "console.log", "capture_mod", "gameinfo.gi"}
 
 
@@ -146,15 +143,23 @@ def prune_links(dst, source):
             entry.unlink()
 
 
+def marked_stage(stage):
+    marker = stage / STAGE_MARKER
+    return not marker.is_symlink() and marker.is_file()
+
+
 def stage_capture_tree(retail: Path, stage: Path, mods: list[Path]):
     retail = retail.resolve(strict=True)
     stage = stage.resolve()
     validate_stage(retail, stage)
 
+    if stage.exists() and any(stage.iterdir()) and not marked_stage(stage):
+        raise ValueError(f"Refusing to mutate unrecognized non-empty stage directory: {stage}")
     stage.mkdir(parents=True, exist_ok=True)
+    (stage / STAGE_MARKER).touch()
     for item in retail.iterdir():
         dst = stage / item.name
-        if item.name == "citadel_addons":
+        if item.name in ("citadel_addons", STAGE_MARKER):
             continue
         if item.name == "bin":
             # bin/win64 must be a real dir with deadlock.exe copied (1 MB) so
@@ -170,10 +175,14 @@ def stage_capture_tree(retail: Path, stage: Path, mods: list[Path]):
                 for f in bitem.iterdir():
                     fdst = folder / f.name
                     if f.name == "deadlock.exe":
-                        if fdst.is_symlink():
-                            fdst.unlink()
-                        if not fdst.exists() or fdst.stat().st_size != f.stat().st_size:
-                            shutil.copyfile(f, fdst)
+                        src = f.stat()
+                        dst_stat = fdst.stat() if not fdst.is_symlink() and fdst.exists() else None
+                        if (not dst_stat or dst_stat.st_size != src.st_size
+                                or dst_stat.st_mtime_ns != src.st_mtime_ns):
+                            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                                fresh = Path(tmp) / f.name
+                                shutil.copy2(f, fresh)
+                                os.replace(fresh, fdst)
                     else:
                         ensure_symlink(fdst, f)
         elif item.name in ("citadel", "core"):
@@ -266,12 +275,15 @@ def patch_gameinfo_addons(gi_path: Path):
     atomic_write(gi_path, text.encode())
 
 
-def prune_addons(stage):
+def prune_addons(stage, last_addon=None):
     root = stage / "citadel_addons"
-    if root.is_symlink():
-        root.unlink()
-    elif root.is_dir():
-        shutil.rmtree(root)
+    if root.is_symlink() or not root.is_dir():
+        return
+    owned = marked_stage(stage)
+    for addon in root.iterdir():
+        if ((owned or addon.name == last_addon) and re.fullmatch(r"hot_\d+_\d+", addon.name)
+                and not addon.is_symlink() and addon.is_dir()):
+            shutil.rmtree(addon)
 
 
 def stage_hotload_addon(stage: Path, mods: list[Path]) -> str | None:
@@ -285,21 +297,28 @@ def stage_hotload_addon(stage: Path, mods: list[Path]) -> str | None:
     return addon.name
 
 
-def find_gamescope_pw_node(launch_log: Path) -> int | None:
+def list_gamescope_pw_nodes() -> set[int]:
+    try:
+        nodes = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=3))
+        result = set()
+        for node in nodes:
+            info = node.get("info", {})
+            props = info.get("props", {})
+            if (node.get("type") == "PipeWire:Interface:Node" and info.get("state") != "error"
+                    and "gamescope" in (props.get("node.name"), props.get("application.name"))):
+                result.add(int(node["id"]))
+        return result
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError, KeyError):
+        return set()
+
+
+def find_gamescope_pw_node(launch_log: Path, exclude=frozenset()) -> int | None:
     if launch_log.is_file():
         m = re.search(r"pipewire: stream available on node ID:\s*(\d+)", launch_log.read_text(errors="replace"))
         if m:
             return int(m.group(1))
-    try:
-        out = subprocess.check_output(["pw-dump"], text=True, timeout=3)
-        for obj in json.loads(out):
-            if obj.get("type") == "PipeWire:Interface:Node":
-                props = obj.get("info", {}).get("props", {})
-                if props.get("node.name") == "gamescope" or props.get("application.name") == "gamescope":
-                    return int(obj["id"])
-    except Exception:
-        pass
-    return None
+    candidates = list_gamescope_pw_nodes() - exclude
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def check_runtime_deps():
@@ -309,17 +328,20 @@ def check_runtime_deps():
         raise RuntimeError("Missing capture tools on PATH: " + ", ".join(missing))
 
 
-def select_h264_encoder():
+def select_h264_encoders():
     candidates = [
         ["nvh264enc", "bitrate=12000", "rc-mode=cbr"],
         ["vaapih264enc", "bitrate=12000", "rate-control=cbr"],
         ["x264enc", "bitrate=12000", "tune=zerolatency", "speed-preset=veryfast"],
     ]
+    available = []
     for encoder in candidates:
         probe = subprocess.run(["gst-inspect-1.0", encoder[0]], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, check=False)
         if probe.returncode == 0:
-            return encoder
+            available.append(encoder)
+    if available:
+        return available
     raise RuntimeError("No GStreamer H.264 encoder found. Install nvh264enc, vaapih264enc or x264enc.")
 
 
@@ -445,11 +467,6 @@ def main(argv=None):
         return
     with capture_lock(args.stage), contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
         hotloaded = capture(args)
-        if args.contact_sheet:
-            contact_sheet(args.out_mp4, args.contact_sheet)
-        if args.hotload and (state := read_session(args.stage)):
-            # Start the idle interval after encoding and contact-sheet generation.
-            save_session(args.stage, state)
     if args.json:
         print(json.dumps(dict(mp4=args.out_mp4, gif=args.out_gif, contact_sheet=args.contact_sheet,
                               hero=args.hero, studio=args.studio, mods=args.mods,
@@ -547,15 +564,16 @@ def stage_capture_assets(args):
 
 
 def session_path(stage):
-    return stage.parent / "capture_session.json"
+    return runtime_dir(stage) / "capture_session.json"
 
 
 def session_config(args):
-    return dict(width=args.width, height=args.height, fps=args.fps, port=args.port,
+    return dict(stage=str(args.stage.resolve()), width=args.width, height=args.height, fps=args.fps, port=args.port,
                 retail=str(args.retail.resolve()), prefix=str(args.prefix), proton=str(args.proton))
 
 
 def save_session(stage, state):
+    runtime_dir(stage).mkdir(parents=True, exist_ok=True)
     state["updated_at"] = time.time()
     atomic_write(session_path(stage), json.dumps(state).encode())
 
@@ -563,7 +581,7 @@ def save_session(stage, state):
 def read_session(stage):
     try:
         state = json.loads(session_path(stage).read_bytes())
-        if not isinstance(state, dict):
+        if not isinstance(state, dict) or state.get("stage") != str(stage.resolve()):
             return None
         for key in ("pid", "pgid", "port", "width", "height", "fps"):
             if type(state[key]) is not int or not 0 < state[key] < 2**31:
@@ -572,7 +590,7 @@ def read_session(stage):
             return None
         if any(not Path(state[k]).is_absolute() for k in ("retail", "prefix", "proton")):
             return None
-        if state["log_path"] != str(stage.parent / "capture_engine.log"):
+        if state["log_path"] != str(runtime_dir(stage) / "capture_engine.log"):
             return None
         if not isinstance(state["studios_mounted"], list):
             return None
@@ -603,20 +621,19 @@ def session_alive(state):
         return False
 
 
-def node_active(node_id):
-    try:
-        nodes = json.loads(subprocess.check_output(["pw-dump"], text=True, timeout=3))
-        return any(node.get("id") == node_id and node.get("type") == "PipeWire:Interface:Node"
-                   and node.get("info", {}).get("state") != "error" for node in nodes)
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
-        return False
+def pipewire_node_alive(node_id):
+    return node_id in list_gamescope_pw_nodes()
+
+
+def session_matches(args, state):
+    return all(state.get(k) == v for k, v in session_config(args).items())
 
 
 def reconnect(args, state):
-    if (not args.hotload or any(state[k] != v for k, v in session_config(args).items())
+    if (not args.hotload or not session_matches(args, state)
             or (args.studio and args.studio not in state["studios_mounted"])
             or not Path(state["log_path"]).is_file() or state["node_id"] is None
-            or not session_alive(state) or not node_active(state["node_id"])):
+            or not session_alive(state) or not pipewire_node_alive(state["node_id"])):
         return None
     try:
         return VConsoleClient("127.0.0.1", state["port"])
@@ -632,19 +649,18 @@ def shutdown(state, client=None, proc=None):
     if client:
         with contextlib.suppress(OSError):
             client.send_cmd("quit")
-            time.sleep(0.5)
         client.close()
     if alive:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(state["pgid"], signal.SIGTERM)
             if proc is not None:
                 try:
-                    proc.wait(timeout=6)
+                    proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     os.killpg(state["pgid"], signal.SIGKILL)
-                    proc.wait(timeout=3)
+                    proc.wait()
             else:
-                for _ in range(60):
+                for _ in range(30):
                     os.killpg(state["pgid"], 0)
                     time.sleep(0.1)
                 os.killpg(state["pgid"], signal.SIGKILL)
@@ -653,19 +669,19 @@ def shutdown(state, client=None, proc=None):
     if wineserver.is_file() and prefix.is_dir():
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             subprocess.run([str(wineserver), "-k"], env=dict(os.environ, WINEPREFIX=str(prefix)),
-                           stdout=subprocess.DEVNULL, timeout=10, check=False)
+                           stdout=subprocess.DEVNULL, timeout=4, check=False)
     return alive
 
 
-def clear_session(stage):
+def clear_session(stage, state):
     session_path(stage).unlink(missing_ok=True)
-    prune_addons(stage)
+    prune_addons(stage, state["last_addon"] if state else None)
 
 
 def stop_session(stage):
     state = read_session(stage)
     stopped = shutdown(state) if state else False
-    clear_session(stage)
+    clear_session(stage, state)
     return stopped
 
 
@@ -715,10 +731,10 @@ def switch_map(args, client, state):
 def launch_game(args):
     args.prefix.mkdir(parents=True, exist_ok=True)
 
-    log_path = args.stage.parent / "capture_engine.log"
+    log_path = runtime_dir(args.stage) / "capture_engine.log"
     if log_path.exists():
         log_path.unlink()
-    launch_log = args.stage.parent / "capture_launch.log"
+    launch_log = runtime_dir(args.stage) / "capture_launch.log"
     if launch_log.exists():
         launch_log.unlink()
 
@@ -756,9 +772,9 @@ def launch_game(args):
                                 stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
 
 
-def await_game(args, proc):
-    log_path = args.stage.parent / "capture_engine.log"
-    launch_log = args.stage.parent / "capture_launch.log"
+def await_game(args, proc, preexisting):
+    log_path = runtime_dir(args.stage) / "capture_engine.log"
+    launch_log = runtime_dir(args.stage) / "capture_launch.log"
     client = None
     # 1. Wait for gamescope PipeWire node ID and map load
     node_id = None
@@ -767,16 +783,15 @@ def await_game(args, proc):
     while time.monotonic() - t0 < 60:
         if proc.poll() is not None:
             raise RuntimeError(f"deadlock.exe exited early rc={proc.returncode}; see {launch_log}")
-        if node_id is None:
-            node_id = find_gamescope_pw_node(launch_log)
-            if node_id is not None:
-                print(f"[capture] Gamescope PipeWire node ID={node_id}", flush=True)
         if not map_ready and log_path.is_file():
             ltxt = log_path.read_text(errors="replace")
             if f"Created physics for {args.map}" in ltxt:
                 map_ready = True
-        if node_id is not None and map_ready:
-            break
+        if map_ready:
+            node_id = find_gamescope_pw_node(launch_log, exclude=preexisting)
+            if node_id is not None:
+                print(f"[capture] Gamescope PipeWire node ID={node_id}", flush=True)
+                break
         time.sleep(0.3)
     if node_id is None or not map_ready:
         raise RuntimeError(f"Timed out waiting for gamescope node ({node_id}) and map load ({map_ready})")
@@ -794,15 +809,11 @@ def await_game(args, proc):
     return client, node_id
 
 
-def record_clip(args, client, node_id, encoder, raw_mp4):
+def record_clip(args, client, node_id, encoders, raw_mp4):
     hero = args.hero if args.hero.startswith("hero_") else f"hero_{args.hero}"
     gst_proc = None
     try:
-        if args.hotload:
-            client.send_cmd("citadel_camera_inspect_mode 0")
-            if not args.studio and not args.keep_hud:
-                client.send_cmd("cl_drawhud 1")
-                client.send_cmd("r_drawpanorama 1")
+        client.send_cmd("citadel_camera_inspect_mode 0")
         print(f"[capture] Selecting {hero} and unlocking abilities...", flush=True)
         client.send_cmd("sv_cheats 1")
         client.send_cmd("citadel_hero_testing_enabled 1")
@@ -811,15 +822,10 @@ def record_clip(args, client, node_id, encoder, raw_mp4):
         client.send_cmd("citadel_hero_testing_give_abilities")
         client.send_cmd("citadel_ability_cooldown_max 1")
         client.send_cmd("citadel_camera_overrides_enabled 0")
-        if args.keep_hud:
-            client.send_cmd("citadel_hud_visible 1")
-            client.send_cmd("cl_drawhud 1")
-            client.send_cmd("r_drawpanorama 1")
-        else:
-            client.send_cmd("citadel_hud_visible 0")
-            if args.studio:
-                client.send_cmd("cl_drawhud 0")
-                client.send_cmd("r_drawpanorama 0")
+        client.send_cmd(f"citadel_hud_visible {int(args.keep_hud)}")
+        draw_ui = int(not args.studio or args.keep_hud)
+        client.send_cmd(f"cl_drawhud {draw_ui}")
+        client.send_cmd(f"r_drawpanorama {draw_ui}")
         if args.studio and not args.turntable:
             set_camera(client, 205, -88, 96, 78)
         client.send_cmd(f"setang {args.pitch} {args.yaw} 0")
@@ -830,12 +836,18 @@ def record_clip(args, client, node_id, encoder, raw_mp4):
         client.drain(1.0)
 
         # 3. Start GStreamer H.264 PipeWire recording (unpauses gamescope swapchain!)
-        print(f"[capture] Starting PipeWire {encoder[0]} recording (node {node_id})...", flush=True)
-        gst_proc = start_pipewire_recorder(node_id, raw_mp4, encoder)
-        recording_start = time.monotonic()
-        time.sleep(1.5)
-        if gst_proc.poll() is not None:
-            raise RuntimeError(f"GStreamer exited early: {gst_proc.stdout.read()}")
+        failures = []
+        for encoder in encoders:
+            print(f"[capture] Starting PipeWire {encoder[0]} recording (node {node_id})...", flush=True)
+            gst_proc = start_pipewire_recorder(node_id, raw_mp4, encoder)
+            recording_start = time.monotonic()
+            time.sleep(1.5)
+            if gst_proc.poll() is None:
+                break
+            output, _ = gst_proc.communicate()
+            failures.append(f"{encoder[0]}: {output}")
+        else:
+            raise RuntimeError("GStreamer exited early: " + "\n".join(failures))
 
         # 4. Trim the walk and camera setup from turntable clips.
         trim_start = record_action(client, args, recording_start)
@@ -855,13 +867,22 @@ def record_clip(args, client, node_id, encoder, raw_mp4):
         if gst_proc and gst_proc.poll() is None:
             gst_proc.send_signal(signal.SIGINT)
             try:
-                gst_proc.wait(timeout=5)
+                gst_proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 gst_proc.kill()
                 gst_proc.wait()
 
 
 def capture(args):
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        return capture_session(args)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def capture_session(args):
+    runtime_dir(args.stage).mkdir(parents=True, exist_ok=True)
     state = read_session(args.stage)
     client = reconnect(args, state) if state else None
     reused = client is not None
@@ -869,29 +890,29 @@ def capture(args):
         stop_session(args.stage)
     proc = None
     keep_alive = False
-    raw_mp4 = args.stage.parent / "raw_pipewire.mkv"
+    raw_mp4 = runtime_dir(args.stage) / "raw_pipewire.mkv"
     try:
         check_runtime_deps()
-        encoder = select_h264_encoder()
+        encoders = select_h264_encoders()
         if not reused:
             studios = stage_capture_assets(args)
             state = dict(session_config(args), idle_timeout=args.idle_timeout,
                          node_id=None, studios_mounted=studios, last_addon=None,
-                         log_path=str(args.stage.parent / "capture_engine.log"))
+                         log_path=str(runtime_dir(args.stage) / "capture_engine.log"))
+            preexisting = list_gamescope_pw_nodes()
             proc = launch_game(args)
             state.update(pid=proc.pid, pgid=proc.pid, started=process_start(proc.pid))
-            if args.hotload:
-                # Publish before waiting for boot so the watchdog can recover an interrupted launch.
-                save_session(args.stage, state)
-                start_watchdog(args.stage, proc.pid)
-            client, state["node_id"] = await_game(args, proc)
+            client, state["node_id"] = await_game(args, proc, preexisting)
             client.drain(1.5)
         if reused or (args.hotload and args.mods):
             switch_map(args, client, state)
-        trim_start = record_clip(args, client, state["node_id"], encoder, raw_mp4)
+        trim_start = record_clip(args, client, state["node_id"], encoders, raw_mp4)
+        finish_capture(args, raw_mp4, trim_start)
         if args.hotload:
             state["idle_timeout"] = args.idle_timeout
             save_session(args.stage, state)
+            if not reused:
+                start_watchdog(args.stage, proc.pid)
             keep_alive = True
     finally:
         if keep_alive:
@@ -899,8 +920,12 @@ def capture(args):
         elif proc is not None or client is not None:
             shutdown(state, client, proc)
             if args.hotload:
-                clear_session(args.stage)
+                clear_session(args.stage, state)
 
+    return reused
+
+
+def finish_capture(args, raw_mp4, trim_start):
     if not raw_mp4.is_file() or raw_mp4.stat().st_size < 10_000:
         raise RuntimeError(f"PipeWire capture produced empty/missing {raw_mp4}")
 
@@ -909,7 +934,8 @@ def capture(args):
     print(f"[capture] Wrote MP4: {args.out_mp4} ({args.out_mp4.stat().st_size} bytes)")
     if args.out_gif:
         print(f"[capture] Wrote GIF: {args.out_gif} ({args.out_gif.stat().st_size} bytes)")
-    return reused
+    if args.contact_sheet:
+        contact_sheet(args.out_mp4, args.contact_sheet)
 
 
 if __name__ == "__main__":

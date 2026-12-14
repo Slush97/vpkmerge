@@ -87,12 +87,28 @@ to a positive integer to change the limit.
 {"hero":"chrono","ability":1,"name":"pulse-v2","mods":["/absolute/pulse_dir.vpk"],"contactSheet":true}
 ```
 
-Or use the CLI from a writable output directory.
+Run the helper directly from the repository root.
 
 ```sh
-deadlock-capture-ability --hero chrono --ability 1 --mod /absolute/pulse_dir.vpk \
+python3 tools/ability_capture.py --hero chrono --ability 1 --mod /absolute/pulse_dir.vpk \
   --out-mp4 pulse.mp4 --out-gif pulse.gif --contact-sheet pulse.png --json
 ```
+
+For MCP, set `VPKMERGE_CAPTURE_SCRIPT` to the absolute path of
+`tools/ability_capture.py` in the server environment. To use the shorter
+command in the examples below, optionally install a symlink on your PATH.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "$PWD/tools/ability_capture.py" "$HOME/.local/bin/deadlock-capture-ability"
+```
+
+Capture defaults to `$XDG_CACHE_HOME/vpkmerge/deadlock-capture` (under
+`~/.cache` when unset). Its `game`, `prefix` and `studios` directories can be
+overridden with `DEADLOCK_CAPTURE_STAGE`, `DEADLOCK_CAPTURE_PREFIX` and
+`DEADLOCK_CAPTURE_STUDIOS`, respectively. Choose an empty stage or one
+already marked with `.vpkmerge-capture-stage` by the helper. When changing
+the stage, set the studios override if your maps live elsewhere.
 
 Repeat `--mod` to mount dependencies. For targeted abilities try
 `--spawn-dummy` (MCP `spawnDummy`) and verify placement in the clip.
@@ -135,7 +151,7 @@ deadlock-capture-ability --hero chrono --studio dark --pitch 24 --yaw 44 --mod /
 ```
 
 Run `python3 tools/build_studios.py` from the repository root with CSDK 13,
-Proton and Pillow installed. Append `gray` or `dark` to build one preset.
+Proton and Pillow installed. Set `PROTON` to override the builder’s Proton executable. Append `gray` or `dark` to build one preset.
 The default output is `$XDG_CACHE_HOME/vpkmerge/deadlock-capture/studios`
 (`~/.cache/vpkmerge/deadlock-capture/studios`). Override it with `--out-dir`
 or set `DEADLOCK_CAPTURE_STUDIOS` for both build and capture. Set `CSDK_ROOT`

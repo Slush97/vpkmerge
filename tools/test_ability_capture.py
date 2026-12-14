@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -19,6 +20,8 @@ class CaptureTests(unittest.TestCase):
     def test_stage_repairs_and_prunes_links(self):
         retail, stage, old = self.root / "retail", self.root / "stage", self.root / "old"
         old.mkdir()
+        stage.mkdir()
+        (stage / capture.STAGE_MARKER).touch()
         folders = ("bin/win64", "citadel", "core")
         for folder in folders:
             (retail / folder).mkdir(parents=True)
@@ -43,25 +46,137 @@ class CaptureTests(unittest.TestCase):
         self.assertFalse((stage / "bin/win64").is_symlink())
         self.assertEqual(list(old.iterdir()), [])
 
+    def test_unrecognized_stage_is_untouched(self):
+        stage = self.root / "unrelated"
+        retail = self.root / "retail"
+        retail.mkdir()
+        for name in ("my_mod", "hot_12_34"):
+            folder = stage / "citadel_addons" / name
+            folder.mkdir(parents=True)
+            (folder / "asset").write_bytes(b"mine")
+        before = set(stage.rglob("*"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            capture.main(["--stop-session", "--stage", str(stage)])
+        with self.assertRaisesRegex(ValueError, "Refusing to mutate unrecognized non-empty stage directory"):
+            capture.stage_capture_tree(retail, stage, [])
+        self.assertEqual(before, set(stage.rglob("*")))
+        for asset in stage.rglob("asset"):
+            self.assertEqual(asset.read_bytes(), b"mine")
+
+    def test_same_size_executable_refresh(self):
+        stage, retail = self.root / "stage", self.root / "retail"
+        (retail / "citadel").mkdir(parents=True)
+        (retail / "citadel/gameinfo.gi").write_text("Game citadel\n")
+        exe = retail / "bin/win64/deadlock.exe"
+        exe.parent.mkdir(parents=True)
+        for version, mtime in [(b"abc", 1000), (b"def", 2000)]:
+            exe.write_bytes(version)
+            os.utime(exe, ns=(mtime, mtime))
+            capture.stage_capture_tree(retail, stage, [])
+            staged = stage / "bin/win64/deadlock.exe"
+            self.assertEqual(staged.read_bytes(), version)
+            self.assertEqual(staged.stat().st_mtime_ns, exe.stat().st_mtime_ns)
+
+    def test_stage_runtime_isolation(self):
+        args, state = self.session_fixture()
+        first, second = args.stage, self.root / "other"
+        alias = self.root / "alias"
+        alias.symlink_to(first)
+        self.assertEqual(capture.runtime_dir(alias), capture.runtime_dir(first))
+        with capture.capture_lock(first), capture.capture_lock(second):
+            for name in (".capture.lock", "capture_session.json", "capture_engine.log",
+                         "capture_launch.log", "raw_pipewire.mkv"):
+                self.assertNotEqual(capture.runtime_dir(first) / name, capture.runtime_dir(second) / name)
+            self.assertIsNone(capture.read_session(second))
+            args.stage = second
+            self.assertFalse(capture.session_matches(args, state))
+            state["log_path"] = str(capture.runtime_dir(second) / "capture_engine.log")
+            capture.save_session(second, state)
+            self.assertIsNone(capture.read_session(second))
+            self.assertFalse(capture.stop_session(second))
+            self.assertIsNotNone(capture.read_session(first))
+
+    def test_pipewire_stream_ownership(self):
+        def node(i, name, key="node.name", state="running"):
+            return dict(id=i, type="PipeWire:Interface:Node", info=dict(state=state, props={key: name}))
+        nodes = [node(1, "gamescope"), node(2, "gamescope", "application.name"),
+                 node(3, "gamescope", state="error"), node(4, "other")]
+        log = self.root / "launch"
+        with patch.object(subprocess, "check_output", return_value=json.dumps(nodes)):
+            self.assertEqual(capture.list_gamescope_pw_nodes(), {1, 2})
+            self.assertFalse(capture.pipewire_node_alive(3))
+            self.assertFalse(capture.pipewire_node_alive(4))
+            self.assertIsNone(capture.find_gamescope_pw_node(log))
+            self.assertEqual(capture.find_gamescope_pw_node(log, exclude={1}), 2)
+            log.write_text("pipewire: stream available on node ID: 5\n")
+            self.assertEqual(capture.find_gamescope_pw_node(log, exclude={1}), 5)
+
+    def test_encoder_retry_and_camera_baseline(self):
+        args, _ = self.session_fixture()
+        for args.hotload in (False, True):
+            client = Mock()
+            bad = Mock(**{"poll.return_value": 1, "communicate.return_value": ("failed", None)})
+            good = Mock(returncode=0, **{"poll.return_value": None, "communicate.return_value": ("", None)})
+            with patch.object(capture.time, "sleep"), patch.object(capture, "record_action") as action, \
+                    patch.object(capture, "start_pipewire_recorder", side_effect=[bad, good]) as start, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                capture.record_clip(args, client, 15, [["nvh264enc"], ["x264enc"]], self.root / "raw")
+            self.assertEqual([c.args[2][0] for c in start.call_args_list], ["nvh264enc", "x264enc"])
+            action.assert_called_once()
+            good.send_signal.assert_called_once_with(signal.SIGINT)
+            commands = [c.args[0] for c in client.send_cmd.call_args_list]
+            for cmd in ("citadel_camera_inspect_mode 0", "citadel_camera_overrides_enabled 0",
+                        "cl_drawhud 1", "r_drawpanorama 1"):
+                self.assertIn(cmd, commands)
+
+    @patch.object(capture, "list_gamescope_pw_nodes", return_value=set())
+    def test_failed_cold_hotload_cleanup(self, _nodes):
+        args, _ = self.session_fixture()
+        capture.session_path(args.stage).unlink()
+        args.out_mp4.touch()
+        args.contact_sheet = self.root / "sheet.png"
+        (capture.runtime_dir(args.stage) / "raw_pipewire.mkv").write_bytes(bytes(11000))
+        proc, client = Mock(pid=12345), Mock()
+        previous = signal.getsignal(signal.SIGTERM)
+        for failure in ("finalize_outputs", "contact_sheet", "terminate"):
+            with patch.object(capture, "check_runtime_deps"), patch.object(capture, "select_h264_encoders"), \
+                    patch.object(capture, "stage_capture_assets"), patch.object(capture, "launch_game", return_value=proc), \
+                    patch.object(capture, "await_game", return_value=(client, 15)), patch.object(capture, "record_clip"), \
+                    patch.object(capture, "finalize_outputs") as finalize, patch.object(capture, "contact_sheet") as sheet, \
+                    patch.object(capture, "start_watchdog") as watchdog, patch.object(capture, "save_session") as save, \
+                    patch.object(capture, "shutdown") as shutdown, contextlib.redirect_stdout(io.StringIO()):
+                if failure == "terminate":
+                    finalize.side_effect = lambda *a, **kw: signal.raise_signal(signal.SIGTERM)
+                else:
+                    (finalize if failure == "finalize_outputs" else sheet).side_effect = RuntimeError(failure)
+                with self.assertRaises(KeyboardInterrupt if failure == "terminate" else RuntimeError):
+                    capture.capture(args)
+                shutdown.assert_called_once()
+                self.assertEqual(shutdown.call_args.args[1:], (client, proc))
+                save.assert_not_called()
+                watchdog.assert_not_called()
+                self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
     def test_preflight(self):
         with patch.object(capture.shutil, "which", return_value=None), \
                 self.assertRaisesRegex(RuntimeError, "gamescope.*gst-launch.*ffmpeg.*ffprobe"):
             capture.check_runtime_deps()
         for index, name in enumerate(["nvh264enc", "vaapih264enc", "x264enc"]):
             with patch.object(subprocess, "run", side_effect=[Mock(returncode=1)] * index +
-                              [Mock(returncode=0)]):
-                encoder = capture.select_h264_encoder()
+                              [Mock(returncode=0)] * (3 - index)):
+                encoder = capture.select_h264_encoders()[0]
                 self.assertEqual(encoder[0], name)
                 if index == 2:
                     self.assertIn("tune=zerolatency", encoder)
         with patch.object(subprocess, "run", return_value=Mock(returncode=1)), \
                 self.assertRaisesRegex(RuntimeError, "No GStreamer"):
-            capture.select_h264_encoder()
+            capture.select_h264_encoders()
         with patch.object(subprocess, "check_output", return_value="0"), \
                 self.assertRaisesRegex(RuntimeError, "positive"):
             capture.contact_sheet("clip", self.root / "out.png")
 
-    def test_archived_state_and_failure_cleanup(self):
+    @patch.object(capture, "list_gamescope_pw_nodes", return_value=set())
+    def test_archived_state_and_failure_cleanup(self, _nodes):
         for flags in ([], ["--turntable"], ["--studio", "gray"]):
             args = capture.parse_args(["--hero", "chrono", "--out-mp4", "out.mp4", "--keep-hud",
                                        "--stage", str(self.root / "game"), "--prefix", str(self.root / "p"),
@@ -73,11 +188,11 @@ class CaptureTests(unittest.TestCase):
                 raise RuntimeError("recorder failed")
 
             def launch(*a, **kw):
-                (self.root / "capture_engine.log").write_text(f"Created physics for {args.map}")
+                (capture.runtime_dir(args.stage) / "capture_engine.log").write_text(f"Created physics for {args.map}")
                 return Mock(**{"poll.return_value": None})
 
             with patch.object(capture, "check_runtime_deps"), \
-                    patch.object(capture, "select_h264_encoder", return_value=["x264enc"]), \
+                    patch.object(capture, "select_h264_encoders", return_value=[["x264enc"]]), \
                     patch.object(capture, "stage_capture_assets"), \
                     patch.object(subprocess, "Popen", side_effect=launch), \
                     patch.object(capture, "find_gamescope_pw_node", return_value=1), \
@@ -113,16 +228,15 @@ class CaptureTests(unittest.TestCase):
         args = capture.parse_args(["--hero", "haze", "--out-mp4", "out.mp4"])
         self.assertEqual(args.retail, game)
         self.assertEqual(args.proton, steam / "steamapps/common/Proton - Experimental/proton")
-        storage = self.root / "storage"
         cache = self.root / ".cache/vpkmerge/deadlock-capture"
-        self.assertEqual(capture.capture_paths(storage), (cache / "game", cache / "prefix"))
-        storage.mkdir()
-        self.assertEqual(capture.capture_paths(storage),
-                         (storage / "deadlock-capture/game", storage / "proton-deadlock-capture"))
+        self.assertEqual(capture.capture_paths(), (cache / "game", cache / "prefix"))
+        os.environ["XDG_CACHE_HOME"] = str(self.root)
+        cache = self.root / "vpkmerge/deadlock-capture"
+        self.assertEqual(capture.capture_paths(), (cache / "game", cache / "prefix"))
         os.environ.update(STEAM_ROOT=str(library), DEADLOCK_CAPTURE_STAGE="/custom/stage",
                           DEADLOCK_CAPTURE_PREFIX="/custom/prefix")
         self.assertEqual(capture.steam_root(), library)
-        self.assertEqual(capture.capture_paths(storage), (Path("/custom/stage"), Path("/custom/prefix")))
+        self.assertEqual(capture.capture_paths(), (Path("/custom/stage"), Path("/custom/prefix")))
 
     def test_mount_order_and_chunks(self):
         retail = self.root / "retail"
@@ -184,10 +298,10 @@ class CaptureTests(unittest.TestCase):
 
         def second():
             waiting.set()
-            with capture.capture_lock(self.root):
+            with capture.capture_lock(self.root / "game"):
                 entered.set()
 
-        with capture.capture_lock(self.root):
+        with capture.capture_lock(self.root / "game"):
             thread = threading.Thread(target=second, daemon=True)
             thread.start()
             self.assertTrue(waiting.wait(2))
@@ -282,7 +396,7 @@ class CaptureTests(unittest.TestCase):
         root.symlink_to(self.root)
         capture.prune_addons(self.root)
         self.assertIsNone(capture.stage_hotload_addon(self.root, []))
-        self.assertFalse(root.exists())
+        self.assertTrue(root.is_symlink())
         name = capture.stage_hotload_addon(self.root, [single, split])
         self.assertRegex(name, r"^hot_\d+_\d+$")
         self.assertNotEqual(name, capture.stage_hotload_addon(self.root, [single]))
@@ -296,12 +410,35 @@ class CaptureTests(unittest.TestCase):
                                    "--prefix", str(self.root / "prefix"), "--proton", str(self.root / "proton"),
                                    "--retail", str(self.root / "retail")])
         args.stage.mkdir()
-        log = self.root / "capture_engine.log"
+        capture.runtime_dir(args.stage).mkdir()
+        log = capture.runtime_dir(args.stage) / "capture_engine.log"
         log.write_text(f"Created physics for {args.map}\n")
         state = dict(capture.session_config(args), pid=45678, pgid=45678, node_id=15,
                      last_addon=None, studios_mounted=[], log_path=str(log))
         capture.save_session(args.stage, state)
         return args, state
+
+    def test_unmarked_cleanup_only_removes_recorded_addon(self):
+        args, state = self.session_fixture()
+        root = args.stage / "citadel_addons"
+        state["last_addon"] = "hot_1_2"
+        capture.save_session(args.stage, state)
+        (root / "hot_1_2").mkdir(parents=True)
+        (root / "hot_3_4").mkdir()
+        with patch.object(capture, "shutdown", return_value=True):
+            self.assertTrue(capture.stop_session(args.stage))
+        self.assertEqual(list(root.iterdir()), [root / "hot_3_4"])
+
+    def test_gamescope_shutdown_escalation(self):
+        args, state = self.session_fixture()
+        proc = Mock()
+        proc.wait.side_effect = [subprocess.TimeoutExpired("gamescope", 3), 0]
+        with patch.object(os, "killpg") as kill:
+            capture.shutdown(state, Mock(), proc)
+        self.assertEqual([c.args for c in kill.call_args_list],
+                         [(state["pgid"], signal.SIGTERM), (state["pgid"], signal.SIGKILL)])
+        self.assertEqual(proc.wait.call_args_list[0].kwargs, {"timeout": 3})
+        self.assertEqual(proc.wait.call_count, 2)
 
     def test_stop_cli_and_timeout(self):
         args, state = self.session_fixture()
@@ -313,7 +450,9 @@ class CaptureTests(unittest.TestCase):
                     capture.parse_args(argv + ["--idle-timeout", bad])
             with self.assertRaises(SystemExit):
                 capture.parse_args(["--hotload"])
+        (args.stage / capture.STAGE_MARKER).touch()
         (args.stage / "citadel_addons/old").mkdir(parents=True)
+        (args.stage / "citadel_addons/hot_12_34").mkdir()
         (args.prefix / "pfx").mkdir(parents=True)
         server = args.proton.parent / "files/bin/wineserver"
         server.parent.mkdir(parents=True)
@@ -328,9 +467,11 @@ class CaptureTests(unittest.TestCase):
                          [{"stopped": True}, {"stopped": False}])
         console.return_value.send_cmd.assert_called_once_with("quit")
         kill.assert_called_once_with(state["pgid"], capture.signal.SIGTERM)
+        self.assertEqual(run.call_args.kwargs["timeout"], 4)
         self.assertEqual(run.call_args.kwargs["env"]["WINEPREFIX"], str(args.prefix / "pfx"))
         self.assertFalse(capture.session_path(args.stage).exists())
-        self.assertFalse((args.stage / "citadel_addons").exists())
+        self.assertTrue((args.stage / "citadel_addons/old").is_dir())
+        self.assertFalse((args.stage / "citadel_addons/hot_12_34").exists())
 
     def test_watchdog(self):
         args, state = self.session_fixture()
@@ -350,7 +491,7 @@ class CaptureTests(unittest.TestCase):
                 patch.object(capture, "VConsoleClient", side_effect=OSError) as console:
             dump.return_value = "[]"
             self.assertIsNone(capture.reconnect(args, state))
-            dump.return_value = '[{"id":15,"type":"PipeWire:Interface:Node"}]'
+            dump.return_value = '[{"id":15,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"gamescope"}}}]'
             args.studio = "dark"
             self.assertIsNone(capture.reconnect(args, state))
             args.studio = None
@@ -366,7 +507,8 @@ class CaptureTests(unittest.TestCase):
         capture.session_path(args.stage).write_text("broken")
         self.assertIsNone(capture.read_session(args.stage))
 
-    def test_hotload_lifecycle(self):
+    @patch.object(capture, "list_gamescope_pw_nodes", return_value=set())
+    def test_hotload_lifecycle(self, _nodes):
         args, state = self.session_fixture()
         capture.session_path(args.stage).unlink()
         (args.retail / "citadel").mkdir(parents=True)
@@ -391,13 +533,13 @@ class CaptureTests(unittest.TestCase):
             return Mock(pid=45678 + game.call_count, **{"poll.return_value": None})
 
         args.out_mp4.touch()
-        (self.root / "raw_pipewire.mkv").write_bytes(bytes(11000))
+        (capture.runtime_dir(args.stage) / "raw_pipewire.mkv").write_bytes(bytes(11000))
         recorder = Mock(returncode=0, **{"poll.return_value": None, "communicate.return_value": ("", None)})
         with patch.object(capture, "check_runtime_deps"), patch.object(capture.time, "sleep"), \
-                patch.object(capture, "select_h264_encoder", return_value=["x264enc"]), \
+                patch.object(capture, "select_h264_encoders", return_value=[["x264enc"]]), \
                 patch.object(capture, "start_watchdog") as watchdog, patch.object(os, "kill"), \
                 patch.object(os, "killpg", side_effect=ProcessLookupError), \
-                patch.object(capture, "node_active", return_value=True), \
+                patch.object(capture, "pipewire_node_alive", return_value=True), \
                 patch.object(capture, "find_gamescope_pw_node", return_value=15), \
                 patch.object(capture, "VConsoleClient", return_value=Mock(send_cmd=send)), \
                 patch.object(subprocess, "Popen", side_effect=launch) as game, \
@@ -438,13 +580,12 @@ class CaptureTests(unittest.TestCase):
     def test_cli_and_json(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(capture, "capture", side_effect=lambda args: print("running")) as run, \
-                patch.object(capture, "contact_sheet") as sheet, \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             capture.main(["--stage", str(self.root / "stage"), "--hero", "chrono", "--ability", "3",
                           "--mod-vpk", "one.vpk", "--mod", "two_dir.vpk", "--spawn-dummy",
                           "--out-mp4", "out.mp4", "--contact-sheet", "out.png", "--json"])
         self.assertTrue(run.call_args.args[0].spawn_dummy)
-        sheet.assert_called_once_with(Path("out.mp4"), Path("out.png"))
+        self.assertEqual(run.call_args.args[0].contact_sheet, Path("out.png"))
         self.assertEqual(stderr.getvalue(), "running\n")
         self.assertEqual(json.loads(stdout.getvalue()), {
             "hero": "chrono", "studio": None, "ability": 3, "mods": ["one.vpk", "two_dir.vpk"],

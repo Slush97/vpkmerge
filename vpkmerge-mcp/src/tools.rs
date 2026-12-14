@@ -2447,7 +2447,14 @@ fn run_capture(
                 let group = Pid::from_child(&child);
                 // Let Python unwind its finally block and stop the separate gamescope session.
                 let _ = kill_process_group(group, Signal::INT);
-                for _ in 0..50 {
+                let grace = Duration::from_millis(
+                    std::env::var("VPKMERGE_CAPTURE_KILL_GRACE_MS")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(10_000),
+                );
+                let interrupted = Instant::now();
+                while interrupted.elapsed() < grace {
                     if child.try_wait()?.is_some() && stdout.is_finished() && stderr.is_finished() {
                         break;
                     }

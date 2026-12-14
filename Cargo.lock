@@ -4359,6 +4359,7 @@ dependencies = [
  "morphic",
  "quick-xml",
  "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

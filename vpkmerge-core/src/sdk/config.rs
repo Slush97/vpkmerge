@@ -93,10 +93,8 @@ fn parse_toml_string(raw: &str) -> Result<String> {
                     Some('"') => out.push('"'),
                     Some('n') => out.push('\n'),
                     Some('t') => out.push('\t'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
+                    Some('r') => out.push('\r'),
+                    Some(other) => bail!("unknown escape \\{other} in sdk.toml string"),
                     None => bail!("unterminated escape in sdk.toml string"),
                 }
             } else {
@@ -136,6 +134,7 @@ fn apply_cohort_key(
 
 fn parse_sdk_toml(text: &str, home: Option<&Path>) -> Result<SdkConfigFile> {
     let mut parsed = SdkConfigFile::default();
+    let mut keys = std::collections::BTreeSet::new();
     let mut current: Option<String> = None;
     for (idx, raw_line) in text.lines().enumerate() {
         let line = strip_toml_comment(raw_line).trim();
@@ -154,7 +153,13 @@ fn parse_sdk_toml(text: &str, home: Option<&Path>) -> Result<SdkConfigFile> {
                         idx + 1
                     )
                 })?;
+            ensure!(
+                !parsed.cohorts.contains_key(name),
+                "duplicate sdk.toml section [{section}] on line {}",
+                idx + 1
+            );
             parsed.cohorts.entry(name.to_owned()).or_default();
+            keys.clear();
             current = Some(name.to_owned());
             continue;
         }
@@ -162,6 +167,11 @@ fn parse_sdk_toml(text: &str, home: Option<&Path>) -> Result<SdkConfigFile> {
             .split_once('=')
             .with_context(|| format!("expected key = value in sdk.toml on line {}", idx + 1))?;
         let key = key.trim();
+        ensure!(
+            keys.insert(key),
+            "duplicate sdk.toml key '{key}' on line {}",
+            idx + 1
+        );
         if current.is_none() && key == "default" {
             parsed.default = Some(parse_toml_string(val)?);
         } else if let Some(name) = &current {
@@ -354,5 +364,33 @@ fn normalize_retail(path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         path.join("game")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_duplicate_keys_and_sections() {
+        for text in [
+            "root='a'\nroot='b'",
+            "default='a'\ndefault='b'",
+            "[cohorts.a]\nroot='a'\nroot='b'",
+            "[cohorts.a]\n[cohorts.b]\n[cohorts.a]",
+        ] {
+            assert!(parse_sdk_toml(text, None).is_err(), "{text}");
+        }
+        parse_sdk_toml(
+            "root='a'\n[cohorts.a]\nroot='b'\n[cohorts.b]\nroot='c'",
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn double_quoted_escapes_are_strict() {
+        assert!(parse_sdk_toml(r#"root = "bad\q""#, None).is_err());
+        assert_eq!(parse_toml_string(r#""\\\"\n\t\r""#).unwrap(), "\\\"\n\t\r");
     }
 }

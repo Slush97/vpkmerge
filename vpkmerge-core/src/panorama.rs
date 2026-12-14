@@ -5,6 +5,7 @@
 //! than relying on a lossy decompiler pass.
 
 mod layout;
+mod mips;
 
 use anyhow::{bail, Context, Result};
 #[cfg(test)]
@@ -24,6 +25,8 @@ pub struct PanoramaDumpOptions {
     pub include_all: bool,
     /// Also copy the exact compiled/raw entry bytes under `_raw/<entry>`.
     pub include_raw: bool,
+    /// Export every stored texture mip without preview resizing or conversions.
+    pub mips: bool,
     /// Optional extra path prefixes. If non-empty, entries must match at least
     /// one prefix after `include_all` / `panorama/` filtering.
     pub prefixes: Vec<String>,
@@ -33,6 +36,8 @@ pub struct PanoramaDumpOptions {
 pub struct PanoramaDumpEntry {
     pub entry: String,
     pub mode: PanoramaDumpMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mip_paths: Vec<String>,
     pub raw_path: Option<String>,
     pub source_path: Option<String>,
     pub raw_size: usize,
@@ -124,7 +129,10 @@ pub fn dump_panorama_workspace<P: AsRef<Path>, O: AsRef<Path>>(
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     cleanup_previous_dump(out_dir)?;
 
-    let info = crate::inspect(vpk_path)?;
+    // One directory parse for the whole dump: reopening a large pak per entry dominated the runtime.
+    let vpk =
+        valve_pak::open(vpk_path).with_context(|| format!("opening {}", vpk_path.display()))?;
+    let file_paths: Vec<String> = vpk.file_paths().cloned().collect();
     let mut entries = Vec::new();
     let mut data_sources = 0usize;
     let mut layout_xml = 0usize;
@@ -137,11 +145,12 @@ pub fn dump_panorama_workspace<P: AsRef<Path>, O: AsRef<Path>>(
     let mut raw_only = 0usize;
     let mut raw_copies = 0usize;
 
-    for entry in &info.file_paths {
+    for entry in &file_paths {
         if !should_dump_entry(entry, options) {
             entries.push(PanoramaDumpEntry {
                 entry: entry.clone(),
                 mode: PanoramaDumpMode::Skipped,
+                mip_paths: Vec::new(),
                 raw_path: None,
                 source_path: None,
                 raw_size: 0,
@@ -151,8 +160,18 @@ pub fn dump_panorama_workspace<P: AsRef<Path>, O: AsRef<Path>>(
             continue;
         }
 
-        let bytes = crate::read_vpk_entry(vpk_path, entry)
+        let bytes = vpk
+            .get_file(entry)
+            .and_then(|mut file| file.read_all())
             .with_context(|| format!("reading {entry:?} from {}", vpk_path.display()))?;
+        let mut mip_paths = Vec::new();
+        if options.mips && entry.ends_with(".vtex_c") {
+            // A format with no stored-mip decode (BC6H) must not fail every other texture.
+            match mips::write_mips(out_dir, entry, &bytes) {
+                Ok(paths) => mip_paths = paths,
+                Err(error) => eprintln!("no stored mips for {entry}: {error:#}"),
+            }
+        }
         let mut raw_path = None;
         if options.include_raw {
             let raw_dest = safe_entry_path(&out_dir.join("_raw"), entry)?;
@@ -362,6 +381,7 @@ pub fn dump_panorama_workspace<P: AsRef<Path>, O: AsRef<Path>>(
         entries.push(PanoramaDumpEntry {
             entry: entry.clone(),
             mode,
+            mip_paths,
             raw_path,
             source_path,
             raw_size: bytes.len(),
@@ -374,7 +394,7 @@ pub fn dump_panorama_workspace<P: AsRef<Path>, O: AsRef<Path>>(
     let report = PanoramaDumpReport {
         vpk: vpk_path.display().to_string(),
         out_dir: out_dir.display().to_string(),
-        entries_total: info.file_paths.len(),
+        entries_total: file_paths.len(),
         entries_dumped: entries
             .iter()
             .filter(|entry| entry.mode != PanoramaDumpMode::Skipped)
@@ -675,10 +695,16 @@ fn cleanup_previous_dump(out_dir: &Path) -> Result<()> {
         .with_context(|| format!("parsing previous manifest {}", manifest_path.display()))?;
     if let Some(entries) = manifest.get("entries").and_then(JsonValue::as_array) {
         for entry in entries {
-            for key in ["raw_path", "source_path"] {
-                let Some(path) = entry.get(key).and_then(JsonValue::as_str) else {
-                    continue;
-                };
+            let mip_paths = entry
+                .get("mip_paths")
+                .and_then(JsonValue::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(JsonValue::as_str);
+            let paths = ["raw_path", "source_path"]
+                .into_iter()
+                .filter_map(|key| entry.get(key).and_then(JsonValue::as_str));
+            for path in paths.chain(mip_paths) {
                 let target = safe_entry_path(out_dir, path)?;
                 if target.is_file() {
                     std::fs::remove_file(&target).with_context(|| {
@@ -1118,6 +1144,7 @@ mod tests {
             entries: vec![PanoramaDumpEntry {
                 entry: "panorama/scripts/example.vjs_c".to_string(),
                 mode: PanoramaDumpMode::DataSource,
+                mip_paths: Vec::new(),
                 raw_path: Some("_raw/panorama/scripts/example.vjs_c".to_string()),
                 source_path: Some("panorama/scripts/example.vjs".to_string()),
                 raw_size: 1,
@@ -1175,6 +1202,7 @@ mod tests {
             entries: vec![PanoramaDumpEntry {
                 entry: "panorama/styles/example.vcss_c".to_string(),
                 mode: PanoramaDumpMode::DataSource,
+                mip_paths: Vec::new(),
                 raw_path: Some("_raw/panorama/styles/example.vcss_c".to_string()),
                 source_path: Some("panorama/styles/example.vcss".to_string()),
                 raw_size: raw.len(),
@@ -1377,6 +1405,7 @@ mod tests {
             entries: vec![PanoramaDumpEntry {
                 entry: entry.to_string(),
                 mode,
+                mip_paths: Vec::new(),
                 raw_path: Some(raw_path.to_string()),
                 source_path: Some(source_path.to_string()),
                 raw_size: 1,

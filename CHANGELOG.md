@@ -1,5 +1,238 @@
 # Changelog
 
+## v0.30.2
+
+Smaller GLB exports for materials whose alt texture never draws, and no more unfixable sound findings on prop and effect models. The compatibility fix was contributed by @oldreceipt (#95).
+
+### CLI (`vpkmerge` 0.30.2)
+
+- GLB exports embed `g_tAltColor_Reveal` only when `g_flAltTextureAmount` has a static value above zero or an expression that decompiles. An expression that fails to decompile leaves viewers on the static amount, so the texture never drew: Nurse Harrow's cloak, hair, upper and lower added about 3.4 MB to her GLB for nothing (#93).
+- Fix: `compatibility check` reported models whose game copy has no game data (the soul container, the urn, ability effect meshes) as unsupported with "Unknown model metadata format". The sound repair now skips a model whose game metadata is empty, since the game binds no sounds on it (#95).
+
+## v0.30.1
+
+Skins that store a root file under an empty directory name open again, and model exports carry the alt colour reveal texture so Grimoire can draw Violet's inked brush. Contributed by @oldreceipt (#91).
+
+### CLI (`vpkmerge` 0.30.1)
+
+- Fix: a pak whose extension lists an empty directory name instead of a single space for its root (the "Puppy Ivy" skin's `tools_thumbnail_cache.sqlite3`) failed every command with `Invalid UTF-8 in cstring`. The reader now treats an empty first directory as the root.
+- GLB exports embed `g_tAltColor_Reveal` for `pbr.vfx` materials with a static `g_flAltTextureAmount` above zero or a dynamic expression on it. Other materials export as before. The extras schema version stays at 4.
+
+## v0.30.0
+
+Parry effects for Grimoire's Door Stuck Mechanics editor. Contributed by @oldreceipt (#88).
+
+### CLI (`vpkmerge` 0.30.0)
+
+- `workshop movement --kind parry` recolours every `particles/abilities/melee/melee_parry*` system: the active parry, the catch on a successful parry, the stun on the parried attacker and the end flash. It takes `--color`, `--end-color` and `--rainbow` like dash and heavy melee. Spellbreaker's parry effects are not included.
+- `--part PART=SPEC` (repeatable) colours one part on its own. PART is `shield`, `catch` or `stun`; SPEC is `original`, `rainbow`, `#RRGGBB` or `#RRGGBB:#RRGGBB`. Unnamed parts take `--color`. An `original` part stays out of the VPK unless it carries a replaced image.
+- `--image` replaces the parry shield glyph and the new `--stun-image` replaces the icon over the parried attacker. `--brightness`, `--illuminated` and `--outline-color` apply to the parry's sprite, rope and trail renderers.
+- Dash and heavy-melee output is unchanged.
+
+## v0.29.3
+
+The Linux CLI runs on glibc 2.35 and newer again (Ubuntu 22.04, Debian 12, ...). v0.29.0 through v0.29.2 needed glibc 2.43, so they failed to start anywhere older than Ubuntu 26.04 (Slush97/grimoire#567, #86).
+
+### CLI (`vpkmerge` 0.29.3)
+
+- Fix: the Linux release binary is built with `cargo zigbuild` against glibc 2.35 instead of the runner's glibc. The release and CI both fail if any symbol needs a newer glibc, and CI runs the binary on Ubuntu 22.04.
+
+## v0.29.2
+
+Animation clips match the model's bones without regard to case, as the engine does. Kelvin no longer plays his idle lying on his back. Contributed by @oldreceipt (#84).
+
+### CLI (`vpkmerge` 0.29.2)
+
+- Fix: NM clip conversion, the static NM pose bake and `workshop motions` donor clips matched bone names exactly, dropping tracks where the animation skeleton and the model differ only in case (Kelvin's `Pelvis`/`Spine_1`/`Spine_2`, Mo & Krill's rider bones and toes, Mirage's right-hand fingers and magazine, Warden's `weapon_bone_IK_target`). An exact match still wins, and a name that folds to two bones matches neither.
+- `morphic::model::Skeleton::find_bone` exposes that lookup.
+
+## v0.29.1
+
+Imported soul containers, urns and hats no longer come out fully metal in game (#82).
+
+### CLI (`vpkmerge` 0.29.1)
+
+- Fix: the importer filled `g_tColor` alpha with 255 and treated it as opacity, but opaque `pbr.vfx` reads that channel as metalness. It now writes 0, the shader's default. Existing imports stay metal until they are re-imported.
+
+## v0.29.0
+
+Model and texture exports for Grimoire's 3D viewer: engine particles, hero materials and the Hideout scene. Contributed by @oldreceipt (#79).
+
+- `panorama dump` reads every entry from one open VPK, and `model export-scene` exports its models in parallel (#80).
+- `panorama dump --mips` skips a texture with no stored-mip decode (BC6H) instead of failing the dump. `export-scene` refuses two requests with the same output and checks `--max-texture`, and a mismatched metalness mask can no longer ask for an oversized metal-rough image (#80).
+- `soundevents --with-format` wraps JSON as `{ "format": { "name": "vpcf61", "guid": "39d3ce1d-9442-4407-9b78-8317145b1732" }, "data": ... }`. The name identifies the stored KV3 schema, resolved from its GUID using VRF's format table; unknown GUIDs have `name: null`. No upgrades are applied. Default JSON output is unchanged. The flag conflicts with `--encode` and `--encode-vpk`.
+- `morphic::kv3::Format` exposes `name()` and canonical lowercase `guid()`, and validates binary KV3 v1..=5 headers. `SoundEvents::format()` exposes the original DATA block's identifier.
+- `panorama dump --mips` exports stored LDR texture mip chains and sidecar metadata without generating levels. Existing previews and the default dump workflow are unchanged.
+- Hero GLBs carry schema-4 material data: packed `pbr.vfx` metalness and roughness, constant AO and source texture reflectivity. Compact unsigned KV3 constants decode correctly.
+- Model draw indices apply only the stored base vertex, fixing shared-buffer aggregate exports. Texture mip ranges include array/volume slices, with `cubemap --slice` for cube-array selection.
+- morphic reads R16 textures (VTEX format 5) through `decode_r16_at`, which returns the raw u16 texels. `texture-volume` exports them losslessly as VTV1 component kind 3 (one u16 per texel) and now accepts a 2D texture as a one-slice volume. `texture-info` also prints `depth` and `format`. Existing VTV1 kinds and volume output are unchanged.
+- `model export --include-outline-shells` preserves and marks authored outline/jitter geometry for Source 2-aware viewers. It composes with existing mesh/material selection; the default still omits shells.
+- `model export-scene` exports a JSON list of static models in one run and keeps VPK directories open between them.
+- World nodes apply their per-draw material overrides, and exported materials record their source path (schema 4), so particle and world materials can be matched by identity.
+- A draw call's own tint and alpha are written as `morphic_tint` primitive extras.
+- A base at `<game>/<mod>/pak01_dir.vpk` also mounts `<game>/core/pak01_dir.vpk` last, as the engine does, so shared materials resolve.
+- `environment_blend` world overlay textures are embedded in model exports.
+- Motion clips no longer count `$cloth_*` bones against the target rig, so cloth-heavy mod skins keep their animations.
+
+## v0.28.0
+
+Area edits and glow for Grimoire's Door Stuck skin editor: an edit can cover only part of a skin part, and a part can glow. Contributed by @oldreceipt (#76).
+
+### CLI (`vpkmerge` 0.28)
+
+- `--mask PNG` limits an edit to the white area of a UV mask (any size; resized to the texture). It works on `trippy-skin --material` (color, pattern and adjustments; alpha is kept), `workshop finish` (roughness and metalness blend toward the target inside the mask) and `workshop surface --mode translucent` (only the masked area turns see-through).
+- New `workshop glow --vpk VPK... --entry VMAT [--mask PNG] [--color RRGGBB] [--strength N] [--animation steady|pulse|rainbow] [--speed X] [--paint-colors] --encode-vpk OUT` turns on self-illumination through the material's existing `g_tSelfIllumMask` slot. Parts without that slot, and parts with animated self-illumination, are refused.
+- `trippy-skin --repaint` now averages to the picked color over the painted texels, so dark textures no longer come out much darker than picked.
+- `workshop surface` no longer turns off the NPR solid outline.
+
+### Library (`vpkmerge-core` 0.28)
+
+- `vpkmerge_core::workshop::{glow_material, surface_area_material, GlowStyle, GlowAnimation}` and `vpkmerge_core::trippy::{edit_material_region_to_addon, blend_material_region}`. `workshop::finish_material` takes an optional mask, and `trippy::repaint_material_pixels` takes optional per-texel weights.
+
+## v0.27.0
+
+Skin exports keep their material channels, and model export can pick authored forms, for Grimoire's Door Stuck skin editor. Contributed by @oldreceipt (#75).
+
+### CLI (`vpkmerge` 0.27)
+
+- New `workshop surface --vpk VPK... --entry VMAT --mode translucent --opacity X --encode-vpk OUT` makes a static PBR material translucent. Opaque color alpha that stores metalness is separated before opacity is set; cutout and dynamically controlled transparency materials are rejected. `--mode ghost` is an experimental research recipe and renders as a red wireframe in game.
+- `trippy-skin` and `trippy-preview` take `--palette HEX,HEX[,HEX[,HEX]]` (two to four color stops; `trippy-skin` needs `--material`) and `--scale X` (0.25 to 8, Moo density only). `trippy-skin --material VMAT --repaint HEX` paints the whole color texture in one color, keeping some luminance detail and the packed alpha.
+- New `moo` trippy style (also `cow`, `cowprint`): cow spots that tile seamlessly at any `--scale`. Other styles keep their output.
+- `model export` takes `--mesh-group NAME`, `--material-group NAME` and `--material-override VMAT` to export an authored body group, material group or override. Without them the default form is exported as before.
+- `workshop finish` writes metalness to the channel the material actually reads (packed color alpha or a separate metalness map) and keeps the source texture's format, size, mips and other channels.
+- `workshop movement --kind heavy-melee` also recolors the top-level heavy-melee particle.
+- `trippy-skin` inserts missing texture scroll parameters, so patterns that only moved in the preview now scroll in game.
+- `vmat` never re-encodes a material (the game renders a re-encoded `.vmat_c` as a red wireframe). A tagless float or vector now rides a constant dynamic expression; an int that cannot change in place fails instead.
+
+### Library (`morphic` 0.11.7, `vpkmerge-core` 0.27)
+
+- `morphic::model::{decode_variant, ModelVariant}`, re-exported as `vpkmerge_core::ModelVariant`. `vpkmerge_core::{export_model, export_hero_model}` take a `&ModelVariant`.
+- `vpkmerge_core::workshop::surface_material` and `vpkmerge_core::trippy::{trippy_preview_sprite_with_palette, trippy_preview_sprite_scaled, repaint_material_pixels}`. `TrippySkinOptions` gains `palette` and `scale`; `MaterialColorAdjustments` gains `repaint`.
+
+## v0.26.0
+
+Material finishes, movement effects and motion previews for Grimoire's Door Stuck editor. Contributed by @oldreceipt (#73).
+
+### CLI (`vpkmerge` 0.26)
+
+- New `workshop finish --vpk VPK... --entry VMAT --roughness X --metalness X --encode-vpk OUT` sets one material's roughness and metalness. Bound roughness/metalness masks are cloned to a path scoped to that material, so other parts sharing the texture stay unchanged. Only `pbr.vfx` materials without animated finish parameters are supported; anything else is an error.
+- New `workshop movement --vpk VPK --kind dash|heavy-melee --color HEX --encode-vpk OUT` recolors the current game's dash or heavy-melee particles. Dash trails also take `--end-color` (gradient) or `--rainbow`, `--brightness` (0.25 to 4), `--illuminated`, and `--image PNG` (up to 512 px, 4 MiB) to swap the rope trail for sprite stamps, with `--outline-color` for image trails. Stamps use a game-authored BC7 sprite layout with its mip chain and transparency, and the particle's resource references are repointed with the renderer.
+- New `workshop motions --vpk VPK... --entry VMDL --clip NAME=CLIP... --out GLB` exports up to eight animation clips onto a hero's rig as a mesh-free GLB for the viewer. `NAME=legacy:CLIP` picks an embedded legacy animation. Root translation is dropped for in-place playback; additive clips and clips that don't match the rig are rejected.
+
+### Library (`vpkmerge-core` 0.26)
+
+- `vpkmerge_core::workshop::{finish_material, movement_fx, MovementFxOptions}` and `vpkmerge_core::workshop_motion::export_motions`.
+
+## v0.25.1
+
+Skin part edits from Grimoire's Door Stuck skin editor no longer render black, and the `holo` and `lava` styles work on hero materials (#71).
+
+### CLI (`vpkmerge` 0.25.1)
+
+- Fix: `trippy-skin --material` saved the part's color texture as an inline PNG with one mip, so hero color maps (alpha 0 almost everywhere) decoded black in `model export` and `texture-hdr`, even for an edit with no changes. The copy now keeps the source texture's format, flags and mip chain (BC7 for hero maps). A 4x4 constant-color texture painted at 256x256 keeps its format and gets a full mip chain.
+- Fix: the `holo` and `lava` styles failed with "double patch path not found" on `trippy-skin --material`, and the whole-hero `trippy-skin` and `trippy-vfx` skipped the same materials. Most hero materials store `g_flSelfIllumScale1 = 1` as a tagless value with no bytes to patch in place. Those materials are now re-encoded with the new values, the way material recolors already promote a neutral tint.
+
+### Library (`morphic` 0.11.6, `vpkmerge-core` 0.25.1)
+
+- `morphic::resize_mip_chain(template, new_mip0)` rebuilds a 2D texture at a new size in the template's format and flags, with the mip chain Valve's compiler would build for that size.
+
+## v0.25.0
+
+Hideout previews and per-material skin edits, for Grimoire's Door Stuck skin editor. Contributed by @oldreceipt (#69).
+
+### CLI (`vpkmerge` 0.25)
+
+- `trippy-skin --material VMAT` paints only that material and gives it its own copy of the color texture, so other parts that share the texture stay unchanged. With `--material`, `--hue-shift DEG`, `--saturation X` and `--brightness X` adjust the source colors; without it they are an error.
+- New `texture-info --vpk VPK [--base VPK] --entry PATH` prints a compiled texture's original `{"width","height"}` without decoding its pixels.
+- New `texture-hdr INPUT [--from-vpk VPK] --out OUT.hdr [--max-size N]` decodes a 2D texture to linear Radiance HDR without clipping bright pixels.
+- `model export` keeps secondary UV sets and vertex colors, and picks up the first-layer textures of `environment_*` (map) materials.
+
+### Library (`morphic` 0.11.5, `vpkmerge-core` 0.25)
+
+- `vpkmerge_core::trippy::{edit_material_to_addon, trippy_material_to_addon, texture_dimensions, adjust_material_pixels, MaterialColorAdjustments}` and `vpkmerge_core::cubemap::export_texture_hdr`.
+- `morphic` meshes keep every `TEXCOORD` set at its semantic index, `environment_*` materials fall back to `g_tColor1`/`g_tNormalRoughness1` and count as vertex-colored, and an unsupported attribute format is a typed `ModelAttributeFormat` error.
+
+## v0.24.0
+
+Hero recolors stop bleeding onto other heroes, and every selectable hero on build 6801 has a recipe (#67).
+
+### CLI (`vpkmerge` 0.24)
+
+- `recolor-hero`, `prism` and `trippy-vfx` no longer edit assets another hero, item or neutral also renders. The bake writes a hero-local copy (`{stem}_{codename}_recolor.{ext}`) and repoints that hero's own particles and materials at it, so everyone else keeps the vanilla file. Shared assets only game data reaches stay vanilla.
+- New `recolor-qa --vpk pak01_dir.vpk [--base VPK] [--hero CODENAME...] [--json] [--strict] [--suggest-shared]` checks every pinned recipe against a live pak: stale paths, entries that don't patch or decode, bleed into other heroes, data channels, skin and UI cues, and color carriers the recipe misses. Exits non-zero when a hero fails. `--suggest-shared` prints each recipe's shared-entry list, to regenerate after a game update.
+- Recipes for Baba, Solomon, Rat King, Violet, Deadman Danny and Nurse Harrow. All 44 selectable heroes pass `recolor-qa` on build 6801.
+- Material recolors keep each tint's own brightness and also recolor chromatic solid outlines.
+- Fix: vertex-color recolors failed on models with KV3 node types 22, 26 or 27 (Solomon's hand and knight shield, Nurse Harrow's vapors).
+- Fix: `model live-materials` found no heroes on builds from 2026-09 on, which dropped `m_bPlayerSelectable`. A hero now counts as selectable when it is neither disabled nor in development.
+
+### Library (`morphic` 0.11.4, `vpkmerge-core` 0.24)
+
+- `vpkmerge_core::recolor_qa` (`audit_heroes`, `QaRun`, `HeroQa`, `Finding`, `QaStatus`) and `recolor_isolate` (`IsolationStats`).
+- `morphic::kv3::decode_lossless` / `encode_v5` / `encode_v5_like` and `morphic::encode_kv3_resource_like`: a lossless KV3 document (wire tags, value flags, typed-array framing, string order) and a v5 writer that reproduces Valve's buffers.
+- `morphic::repoint_resource_refs` redirects resource strings and keeps the `RERL` block in sync; `morphic::resource::{resource_id, read_rerl, write_rerl}`.
+
+## v0.23.2
+
+### CLI (`vpkmerge` 0.23.2)
+
+- `attachments` repairs Calico's cat form and Silver's wolf form cameras. `check` now also flags models an earlier repair left incomplete: missing cat-camera attachments and settings, or legacy wolf camera poses Valve no longer ships. `heal` restores the cat-camera data and converts the old wolf poses to current root coordinates, keeping authored camera settings and every other VPK entry. Repeat repairs change nothing. Contributed by @oldreceipt (#65).
+
+## v0.23.1
+
+### CLI (`vpkmerge` 0.23.1)
+
+- `compatibility` restores missing footstep and movement sound bindings. Older skins can lack the model's `TaggedSoundSettings_t` block, which leaves animation-tagged footsteps unbound. `check` reports these as `sounds` and `heal` copies the block from the installed model, keeping any sound settings the mod already sets (even an empty block). Sound and skeleton repairs combine on one model. Contributed by @oldreceipt (#63).
+
+## v0.23.0
+
+New `compatibility` command for mods broken by game updates. It fills in the game data and names a mod is missing and updates skeleton layouts it can verify, keeping every value the mod already sets. Contributed by @oldreceipt (#61).
+
+### CLI (`vpkmerge` 0.23)
+
+- `compatibility check --base pak01_dir.vpk MOD_dir.vpk... [--json]` lists, per mod, the repairs it can make (`repairable`) and the differences it leaves alone (`unsupported`, with a reason). An empty report means no supported repair was found, not that the mod is fully compatible.
+- `compatibility heal --base pak01_dir.vpk MOD_dir.vpk --output OUT_dir.vpk [--json]` writes those repairs to a new VPK with every other entry unchanged, and verifies each packed entry before returning. Writes nothing when there is nothing to repair.
+- Repairs cover missing ability/hero object fields, missing localization tokens, equivalent sampling skeleton layouts and absent animation bindings on modern models. Larger pose or hierarchy changes, custom masks, authored clips and unknown schemas are declined.
+- `--animation-overrides` (both subcommands) declines rig repairs, for when other enabled mods ship skeletons, graphs or clips.
+
+### Library (`morphic` 0.11.3, `vpkmerge-core` 0.23)
+
+- `vpkmerge_core::CompatibilityRepairer`, `CompatibilityReport`, `RepairStatus`.
+- `morphic::kv3::decode_flagged`/`encode_flagged` and `ValueFlags` keep each node's semantic resource flag through structural edits.
+- `morphic::kv3` reads pre-versioned VKV3 (raw, LZ4 and Valve block compression) and refuses legacy semantic flags it can't convert.
+
+## v0.22.1
+
+### CLI (`vpkmerge` 0.22.1)
+
+- Fix: `attachments heal` failed with `float patch path not found or not a float` on models that store attachment vectors as `DOUBLE` instead of `FLOAT` (e.g. After School Mina). It now writes each component at the width the mod stores it (#59).
+
+### Library (`morphic` 0.11.2, `vpkmerge-core` 0.22.1)
+
+- `morphic::kv3::set_reals` patches real-number fields in place at their stored width: `FLOAT`, `DOUBLE`, or a tagless `DOUBLE_ZERO`/`DOUBLE_ONE` flipped between the two.
+
+## v0.22.0
+
+New `attachments` command for hero model swaps broken by Deadlock's camera change. The update re-framed every attachment parented to `root_motion` (camera pivots, aim, zipline, lean), so a swap compiled before it puts the camera in the wrong place (#57).
+
+### CLI (`vpkmerge` 0.22)
+
+- `attachments check --base pak01_dir.vpk MOD_dir.vpk... [--json]` flags each model whose `root_motion` attachments are rotated more than 30 degrees from the game's. JSON shape and error handling match `vdata-check`.
+- `attachments heal --base pak01_dir.vpk MOD_dir.vpk --output OUT_dir.vpk` copies the game's offsets and rotations onto those attachments in place and repacks the VPK with every other entry unchanged. Writes nothing when there is nothing to heal.
+- Fix: KV3 now reads node types 22 (`INT8`), 26 and 27 (`UINT32_ZERO`/`UINT32_ONE`). Current game models use them, and every decode of their mesh blocks failed with `unknown KV3 node type: 26`.
+
+### Library (`morphic` 0.11.1, `vpkmerge-core` 0.22)
+
+- `vpkmerge_core::AttachmentHealer`, `AttachmentReport`, `AttachmentStatus`, `HealedModel`, `STALE_DEGREES`.
+- `morphic::kv3` decodes the three new node types, and `set_floats`/`set_scalars`/`set_strings` step over them.
+
+## v0.21.1
+
+Fix: the sound and hero catalogs work again on current Deadlock builds. Valve's recent data changes broke three things Grimoire's Foundry tab relies on. Contributed by @oldreceipt (#55).
+
+- `catalog voiceline` and `catalog cache` no longer fail when the pak has no English caption file (current builds don't ship one). A caption file that is there but unreadable or malformed still errors.
+- A voice line's `hero` is the bare codename again (`atlas`). The game now writes `context_name` as `hero_atlas`, so `--hero atlas` matched nothing and labels kept the hero's name. The catalog cache schema moves to 2, so existing caches rebuild on the next run.
+- `catalog heroes` lists heroes as selectable again. Current builds dropped `m_bPlayerSelectable`, which left the selectable list empty. Selectable now means `m_eHeroDevelopmentState` is `Release`, `DebugOnly` test rigs are skipped, and older data still reads the legacy flag. On build 25841406 that is 41 selectable of 63.
+
 ## v0.21.0
 
 Faster textured model export, and `model export --max-texture N` for previews. Built for Grimoire's Locker 3D viewer, which bakes its hero models at 1024 px (#48). Full-size output is unchanged apart from GLB buffer layout.

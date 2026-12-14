@@ -35,6 +35,33 @@ let img = morphic::decode_at(&bytes, &DecodeOptions { mip: 0, slice: 0, face: 0 
 `Image::data` is either `Rgba8(Vec<u8>)` for LDR formats or `Rgba16F(Vec<f16>)`
 for HDR formats (BC6H, RGBA16161616F). Top-left origin, row-major.
 
+### Stored mip export
+
+`morphic::decode_stored_mips(&bytes)` returns the stored LDR levels in mip order,
+largest first. It reads the header's level count and compressed-mip-size table,
+decompresses LZ4 payloads, and crops each level to VRF's display rectangle.
+Partial chains stay partial, and one-level textures stay one level. It selects
+face 0 / slice 0 and returns unpremultiplied RGBA8 without gamma, YCoCg, or
+normal-map conversions. HDR and Zstd-compressed mip payloads return errors.
+
+The CLI exposes this through `vpkmerge panorama dump --mips`. For an entry
+`materials/particle/example.vtex_c`, it adds `example.mip0.png`,
+`example.mip1.png`, etc. beside the existing `example.png` preview, plus
+`example.mips.json`. The JSON lists the stored format, level count, `one_level`,
+`no_lod`, face/slice selection, and each level's dimensions and workspace-relative
+path. PNG levels keep their full decoded dimensions and stored alpha. They have
+no color profile. The existing preview can still be resized or display-converted.
+
+```powershell
+vpkmerge panorama dump --vpk $pak --out-dir output --no-raw --mips `
+  --prefix materials/particle/noise/noise_flow/noise_flow.vtex_c
+```
+
+Without `--mips`, no new files or manifest fields are emitted. With the flag,
+`_manifest.json` tracks the added files in `mip_paths` so a later dump removes
+stale levels. The sidecars are export-only; `panorama build` uses the existing
+preview/raw entry workflow. See [VRF verification](../docs/vtex-stored-mips.md).
+
 ### Edit
 
 `morphic::encode_image` is the inverse of `decode_image`, producing wire
@@ -49,6 +76,10 @@ on top of it:
   per-face mip pyramid from a new mip-0 [`Image`]. Downsamples 2x2 (box
   filter) at each level, re-encodes in the texture's format, and splices
   every mip. For cubemaps, other faces remain byte-exact.
+- `resize_mip_chain`: the same regeneration for a 2D texture at a new size.
+  The original is only a template for format, flags and the other blocks;
+  the mip chain stops where Valve's compiler stops (4 px short edge for
+  block formats, 1 px for uncompressed).
 
 ```rust
 use morphic::{decode, inspect, replace_mip_chain};
@@ -63,9 +94,9 @@ let modified = replace_mip_chain(&bytes, &img)?;
 std::fs::write("hero_albedo.modified.vtex_c", &modified)?;
 ```
 
-Constraints: same dimensions and same format as the original (no
-resize or format conversion yet), and no support for inline `PNG_*` /
-`JPEG_*` formats (no on-wire mip chain to regenerate).
+Constraints: same format as the original (no format conversion yet),
+same dimensions except through `resize_mip_chain`, and no support for
+inline `PNG_*` / `JPEG_*` formats (no on-wire mip chain to regenerate).
 
 ## Layout
 
@@ -161,9 +192,9 @@ by padding to the next 4x4 multiple via edge replication, then taking the
 encoder's first block; the decoder's matching scratch-buffer path lifts
 those bytes back into the smaller mip dims.
 
-Still pending: same-resource-different-format / different-dim rewrites,
-3D texture arrays, and VPK entry replacement (so a re-encoded `.vtex_c`
-can flow back into a `.vpk` from the CLI / GUI).
+Still pending: same-resource-different-format rewrites, 3D texture
+arrays, and VPK entry replacement (so a re-encoded `.vtex_c` can flow
+back into a `.vpk` from the CLI / GUI).
 
 ## Attribution
 

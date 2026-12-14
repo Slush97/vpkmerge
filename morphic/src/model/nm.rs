@@ -196,8 +196,8 @@ pub fn bake_nm_pose(
     }
     let mut by_name: HashMap<String, LocalPose> = HashMap::with_capacity(pose.bones.len());
     for (name, bp) in skeleton.bone_names.iter().zip(pose.bones.iter()) {
-        if let Some(lp) = bp {
-            by_name.insert(name.clone(), *lp);
+        if let (Some(lp), Some(bone)) = (bp, model.skeleton.find_bone(name)) {
+            by_name.insert(model.skeleton.bones[bone].name.clone(), *lp);
         }
     }
     Ok(super::pose::bake_pose_named(model, &by_name))
@@ -338,12 +338,11 @@ fn nm_clip_from_value(data: &Value) -> Result<NmClip, DecodeError> {
     let compressed_pose_offsets = data
         .get("m_compressedPoseOffsets")
         .and_then(Value::as_array)
-        .map(|a| {
+        .map_or_default(|a| {
             a.iter()
                 .filter_map(|v| v.as_uint().map(|u| u as u32))
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
 
     let tracks = decode_frames(
         &settings,
@@ -379,7 +378,7 @@ pub fn nm_clip_to_clip(clip: &NmClip, skel: &NmSkeleton, model: &Skeleton, name:
         let Some(bone_name) = skel.bone_names.get(i) else {
             continue;
         };
-        let Some(bone) = model.bones.iter().position(|b| &b.name == bone_name) else {
+        let Some(bone) = model.find_bone(bone_name) else {
             continue;
         };
         let s = &t.settings;

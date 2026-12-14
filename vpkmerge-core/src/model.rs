@@ -8,8 +8,8 @@ use morphic::kv3::Value;
 use std::path::Path;
 
 pub use morphic::model::{
-    BlockSummary, DrawCallInfo, GlbOptions, ModelInfo, PrimitiveSelection, RemovedDrawCall,
-    ReplacedMeshGroup, ReplacedMeshPart, SegmentBy, VertexTarget,
+    BlockSummary, DrawCallInfo, GlbOptions, ModelInfo, ModelVariant, PrimitiveSelection,
+    RemovedDrawCall, ReplacedMeshGroup, ReplacedMeshPart, SegmentBy, VertexTarget,
 };
 
 /// Default candidate clips for a bare `--pose`, in priority order. Menu-pose
@@ -76,13 +76,13 @@ impl AnimOptions {
 /// their geometry but reference materials/textures that may live in the base
 /// pak, so the model exporter needs both. Implements [`morphic::model::FileResolver`]
 /// to keep `morphic` free of VPK I/O.
-struct VpkResolver {
-    vpks: Vec<valve_pak::VPK>,
+struct VpkResolver<'a> {
+    vpks: &'a [valve_pak::VPK],
 }
 
-impl morphic::model::FileResolver for VpkResolver {
+impl morphic::model::FileResolver for VpkResolver<'_> {
     fn resolve(&self, compiled_path: &str) -> Option<Vec<u8>> {
-        for vpk in &self.vpks {
+        for vpk in self.vpks {
             if let Ok(mut vf) = vpk.get_file(compiled_path) {
                 if let Ok(bytes) = vf.read_all() {
                     return Some(bytes);
@@ -105,6 +105,7 @@ pub fn export_model(
     entry: &str,
     base: Option<&Path>,
     anim: &AnimOptions,
+    variant: &ModelVariant,
     glb_opts: GlbOptions,
     out: impl AsRef<Path>,
 ) -> Result<()> {
@@ -112,7 +113,86 @@ pub fn export_model(
     if read_entry(&vpks, entry).is_none() {
         anyhow::bail!("model entry {entry} not found in the given VPK(s)");
     }
-    export_resolved(vpks, entry, anim, glb_opts, out.as_ref())
+    export_resolved(&vpks, entry, anim, variant, glb_opts, out.as_ref())
+}
+
+/// A static scene export request. Each output uses its own authored variant and pose.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneModelRequest {
+    pub entry: String,
+    pub out: std::path::PathBuf,
+    pub pose: Option<String>,
+    pub material_group: Option<String>,
+    #[serde(default)]
+    pub material_overrides: Vec<SceneMaterialOverride>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneMaterialOverride {
+    pub mesh_index: usize,
+    pub draw_call_index: u32,
+    pub material: String,
+}
+
+/// Export scene models in parallel, opening the source and fallback archives once.
+/// A failed model is reported independently so the caller can retry partial caches.
+pub fn export_scene_models(
+    vpk: &Path,
+    base: Option<&Path>,
+    requests: &[SceneModelRequest],
+    glb_opts: GlbOptions,
+) -> Result<Vec<Option<String>>> {
+    use rayon::prelude::*;
+
+    // Parallel writers to one path would interleave a GLB and still report success.
+    let mut outputs = std::collections::HashSet::new();
+    for request in requests {
+        anyhow::ensure!(
+            outputs.insert(&request.out),
+            "two scene requests write {}",
+            request.out.display()
+        );
+    }
+
+    let vpks = open_vpks(vpk, base)?;
+    Ok(requests
+        .par_iter()
+        .map(|request| {
+            let anim = AnimOptions {
+                no_anim: true,
+                pose: request.pose.as_ref().map(|clip| PoseSelection {
+                    clips: vec![clip.clone()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let variant = ModelVariant {
+                material_group: request.material_group.clone(),
+                draw_material_overrides: request
+                    .material_overrides
+                    .iter()
+                    .map(|entry| morphic::model::DrawMaterialOverride {
+                        mesh_index: entry.mesh_index,
+                        draw_call_index: entry.draw_call_index,
+                        material: entry.material.clone(),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            export_resolved(
+                &vpks,
+                &request.entry,
+                &anim,
+                &variant,
+                glb_opts,
+                &request.out,
+            )
+            .err()
+            .map(|error| format!("{error:#}"))
+        })
+        .collect())
 }
 
 /// Like [`export_model`] but discovers the hero's body model by codename instead
@@ -126,6 +206,7 @@ pub fn export_hero_model(
     codename: &str,
     base: Option<&Path>,
     anim: &AnimOptions,
+    variant: &ModelVariant,
     glb_opts: GlbOptions,
     out: impl AsRef<Path>,
 ) -> Result<()> {
@@ -133,7 +214,7 @@ pub fn export_hero_model(
     let entry = discover_hero_entry(&vpks, codename).with_context(|| {
         format!("no body model (`<dir>/{codename}.vmdl_c` under models/heroes*) found in the given VPK(s)")
     })?;
-    export_resolved(vpks, &entry, anim, glb_opts, out.as_ref())
+    export_resolved(&vpks, &entry, anim, variant, glb_opts, out.as_ref())
 }
 
 /// Opens the VPKs in resolution priority order: `vpk` first (a skin's overrides
@@ -145,22 +226,41 @@ pub(crate) fn open_vpks(vpk: &Path, base: Option<&Path>) -> Result<Vec<valve_pak
         vec![valve_pak::open(vpk).with_context(|| format!("opening {}", vpk.display()))?];
     if let Some(base) = base.filter(|&base| base != vpk) {
         vpks.push(valve_pak::open(base).with_context(|| format!("opening {}", base.display()))?);
+        // The engine mounts core beneath every game: shared materials such as
+        // materials/models/solids/black.vmat ship only there.
+        if let Some(core) = core_pak_for(base).filter(|core| core.is_file()) {
+            vpks.push(
+                valve_pak::open(&core).with_context(|| format!("opening {}", core.display()))?,
+            );
+        }
     }
     Ok(vpks)
 }
 
+/// `<game>/core/pak01_dir.vpk` for a base pak at `<game>/<mod>/pak01_dir.vpk`,
+/// unless the base is core's own.
+fn core_pak_for(base: &Path) -> Option<std::path::PathBuf> {
+    let mod_dir = base.parent()?;
+    if mod_dir.file_name()?.eq_ignore_ascii_case("core") {
+        return None;
+    }
+    Some(mod_dir.parent()?.join("core").join(base.file_name()?))
+}
+
 /// Reads `entry`, decodes it, textures it via the cross-VPK resolver, and writes
-/// the `.glb`. Consumes `vpks` (they move into the resolver).
+/// the `.glb`, borrowing the open archives so a batch reuses their directories.
 fn export_resolved(
-    vpks: Vec<valve_pak::VPK>,
+    vpks: &[valve_pak::VPK],
     entry: &str,
     anim: &AnimOptions,
+    variant: &ModelVariant,
     glb_opts: GlbOptions,
     out: &Path,
 ) -> Result<()> {
     let bytes =
-        read_entry(&vpks, entry).with_context(|| format!("model entry {entry} not found"))?;
-    let mut model = morphic::model::decode(&bytes).with_context(|| format!("decoding {entry}"))?;
+        read_entry(vpks, entry).with_context(|| format!("model entry {entry} not found"))?;
+    let mut model = morphic::model::decode_variant(&bytes, variant)
+        .with_context(|| format!("decoding {entry}"))?;
 
     if let Some(pose) = &anim.pose {
         let candidates: Vec<&str> = if pose.clips.is_empty() {
@@ -200,7 +300,7 @@ fn export_resolved(
         let nm_posed = if has_own_clip || donor_has_clip {
             None
         } else {
-            bake_loose_nm_pose(&vpks, entry, &model, &candidates)
+            bake_loose_nm_pose(vpks, entry, &model, &candidates)
         };
         if pose.require {
             let has_clip = has_own_clip || donor_has_clip || nm_posed.is_some();
@@ -410,7 +510,7 @@ pub fn export_hero_preview(
     let pose_name = pose.as_ref().map(|c| c.name.clone());
     model.animations = pose.into_iter().collect();
 
-    let resolver = VpkResolver { vpks };
+    let resolver = VpkResolver { vpks: &vpks };
     let glb = morphic::model::to_glb_textured(&model, &resolver, GlbOptions::default())
         .with_context(|| format!("writing glb for {entry}"))?;
     write_file(out.as_ref(), &glb)?;
@@ -810,16 +910,13 @@ pub fn live_hero_materials(
     let mut out = Vec::with_capacity(by_material.len());
     for (material, (vertex_count, meshes)) in by_material {
         let (material_source, parsed, textures) = inspect_material_full(&vpks, has_base, &material);
-        let feature_flags = parsed
-            .as_ref()
-            .map(|mat| {
-                mat.int_params
-                    .iter()
-                    .filter(|(name, value)| name.starts_with("F_") && **value != 0)
-                    .map(|(name, value)| (name.clone(), *value))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let feature_flags = parsed.as_ref().map_or_default(|mat| {
+            mat.int_params
+                .iter()
+                .filter(|(name, value)| name.starts_with("F_") && **value != 0)
+                .map(|(name, value)| (name.clone(), *value))
+                .collect()
+        });
         let shader_name = parsed
             .as_ref()
             .and_then(|mat| (!mat.shader_name.is_empty()).then(|| mat.shader_name.clone()));
@@ -1086,7 +1183,7 @@ pub fn export_model_group_glb(
         anyhow::bail!("group selector matched no exportable geometry");
     }
 
-    let resolver = VpkResolver { vpks };
+    let resolver = VpkResolver { vpks: &vpks };
     let glb = morphic::model::to_glb_textured(&model, &resolver, GlbOptions::default())
         .with_context(|| format!("writing group glb for {entry}"))?;
     let out = out_glb.as_ref();
@@ -1976,6 +2073,39 @@ mod tests {
     #![allow(clippy::float_cmp)]
 
     use super::*;
+
+    #[test]
+    fn scene_requests_cannot_share_an_output() {
+        let request = || SceneModelRequest {
+            entry: "models/a.vmdl_c".into(),
+            out: "same.glb".into(),
+            pose: None,
+            material_group: None,
+            material_overrides: Vec::new(),
+        };
+        let error = export_scene_models(
+            Path::new("missing.vpk"),
+            None,
+            &[request(), request()],
+            GlbOptions::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("same.glb"), "{error:#}");
+    }
+
+    #[test]
+    fn core_pak_follows_a_game_base() {
+        let game = Path::new("Deadlock").join("game");
+        assert_eq!(
+            super::core_pak_for(&game.join("citadel").join("pak01_dir.vpk")),
+            Some(game.join("core").join("pak01_dir.vpk"))
+        );
+        assert_eq!(
+            super::core_pak_for(&game.join("core").join("pak01_dir.vpk")),
+            None
+        );
+        assert_eq!(super::core_pak_for(Path::new("pak01_dir.vpk")), None);
+    }
 
     fn clip(name: &str, fps: f32, frame_count: usize, looping: bool) -> morphic::model::Clip {
         morphic::model::Clip {

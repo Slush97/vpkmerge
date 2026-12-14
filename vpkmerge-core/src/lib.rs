@@ -18,10 +18,6 @@ use std::path::{Path, PathBuf};
 pub mod model;
 pub mod portrait;
 pub mod schema;
-#[expect(
-    clippy::collapsible_match,
-    reason = "keep SDK preflight identical to upstream 0fd96de"
-)]
 pub mod sdk;
 pub use model::{
     apply_model_edit_glb, bake_uv_atlas, bake_uv_mask, edit_model_geometry, export_femodel_json,
@@ -32,7 +28,7 @@ pub use model::{
     replace_model_group, replace_model_part, AnimOptions, ClipSummary, DrawCallInfo,
     DrawCallSkinInfo, GeometryEdit, GeometryEditReport, GlbOptions, LiveHeroEntry,
     LiveHeroMaterial, MaterialRemovalReport, ModelDrawCallInspection, ModelEntry, ModelInfo,
-    ModelPartInspection, ModelPartSelector, ModelRecolorEntry, PartReplacementReport,
+    ModelPartInspection, ModelPartSelector, ModelRecolorEntry, ModelVariant, PartReplacementReport,
     PoseSelection, RemovedDrawCall, ReplacedMeshGroup, ReplacedMeshPart, ResolvedResource,
     ResolvedTextureParam, SegmentBy, SuggestedPartGroup, UvSegmentInfo, VertexTarget,
     DEFAULT_POSE_CLIPS,
@@ -74,8 +70,16 @@ pub use localization::{
 pub mod vdata_check;
 pub use vdata_check::{check_vdata, VdataChecker, VdataReport, VdataStatus};
 
+pub mod attachment_heal;
+mod model_metadata;
+pub use attachment_heal::{
+    AttachmentHealer, AttachmentReport, AttachmentStatus, HealedModel, STALE_DEGREES,
+};
+
 pub mod cubemap;
-pub use cubemap::{export_cubemap_hdr, CubemapFaceReport, CUBEMAP_FACE_NAMES};
+pub use cubemap::{
+    export_cubemap_hdr, export_cubemap_hdr_at, CubemapFaceReport, CUBEMAP_FACE_NAMES,
+};
 
 pub mod decompile;
 pub use decompile::{decompile, format_name_for};
@@ -147,6 +151,8 @@ pub use trippy::{
 };
 
 pub mod vmat_style;
+pub mod workshop;
+pub mod workshop_motion;
 pub use vmat_style::{
     list_materials, patch_vmat_params, style_materials_to_addon, VmatEdit, VmatInfo,
     VmatPatchStats, VmatPreset, VmatStyleReport, VmatTargets,
@@ -2188,3 +2194,6 @@ mod tests {
         Ok(())
     }
 }
+
+pub mod compatibility;
+pub use compatibility::{CompatibilityRepairer, CompatibilityReport, RepairStatus};

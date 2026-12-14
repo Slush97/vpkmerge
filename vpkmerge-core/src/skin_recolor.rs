@@ -305,7 +305,7 @@ fn follow_material(
             if let Some(bytes) = read_entry(vpks, &entry).filter(|b| unencodable(b).is_none()) {
                 let mut image = decode_rgba(&bytes)?;
                 if let ImageData::Rgba8(px) = &mut image.data {
-                    for p in px.chunks_exact_mut(4) {
+                    for p in px.as_chunks_mut::<4>().0 {
                         let out = tint.apply([p[0], p[1], p[2]]);
                         p[..3].copy_from_slice(&out);
                     }
@@ -703,7 +703,7 @@ impl<'a> Painter<'a> {
         px.par_chunks_mut(stride).enumerate().for_each(|(y, row)| {
             let mut scratch = vec![0f32; self.centers.len()];
             let mut moved = 0;
-            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+            for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 if let Some(e) = self.edit_at(x, y, [p[0], p[1], p[2]], &mut scratch) {
                     p[..3].copy_from_slice(&lab_to_srgb(e.lab_out));
                     if e.strength > 0.01 {
@@ -736,7 +736,7 @@ impl<'a> Painter<'a> {
         px.par_chunks_mut(sw * 4).enumerate().for_each(|(y, row)| {
             let mut scratch = vec![0f32; self.centers.len()];
             let ay = ((y * rh) / sh).min(ah - 1);
-            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+            for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let ax = ((x * rw) / sw).min(aw - 1);
                 let i = (ay * aw + ax) * 4;
                 let Some(e) = self.edit_at(ax, ay, [src[i], src[i + 1], src[i + 2]], &mut scratch)

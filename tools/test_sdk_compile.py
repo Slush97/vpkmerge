@@ -16,6 +16,10 @@ from unittest.mock import patch
 from tools import sdk_compile
 
 TOOLS = Path(__file__).resolve().parent
+DEFAULT_REAL_BIN = Path(
+    os.environ.get("SDK_TEST_REAL_BIN")
+    or (Path(os.environ["CARGO_TARGET_DIR"]) / "debug/vpkmerge" if os.environ.get("CARGO_TARGET_DIR") else TOOLS.parent / "target/debug/vpkmerge")
+)
 WRAPPERS = (
     "hero-model-compiler/build_hero_model.py",
     "hero-model-compiler/compile_resource.py",
@@ -320,7 +324,7 @@ class CompileBridgeTests(unittest.TestCase):
             sdk_compile.compile_assets(self.args(), [Path("source")])
 
     def test_panorama_dotted_addon_with_actual_sdk_cli(self) -> None:
-        binary = Path(os.environ.get("SDK_TEST_REAL_BIN", TOOLS.parent / "target/debug/vpkmerge"))
+        binary = Path(os.environ.get("SDK_TEST_REAL_BIN", DEFAULT_REAL_BIN))
         self.assertTrue(binary.is_file(), "build vpkmerge-cli before running this integration test")
         module = load_wrapper(WRAPPERS[2])
         sdk = self.root / "sdk"

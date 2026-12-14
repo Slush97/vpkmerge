@@ -18,13 +18,12 @@
     clippy::cast_sign_loss
 )]
 
-use super::node;
 use super::types::Value;
 use super::wire::{Document, Node, Val};
-use super::Format;
+use super::{node, Format, Seg, ValueFlags};
 use crate::error::DecodeError;
 
-/// Legacy pre-versioned VKV3 magic (0x03 'V' 'K' 'V'). Unsupported.
+/// Legacy pre-versioned VKV3 magic, dispatched to the interleaved wire reader.
 const MAGIC_LEGACY: u32 = 0x0356_4B56;
 /// High 24 bits shared by all versioned magics: 'V' 'K' '3' little-endian with
 /// the version in the low byte (`05 33 56 4B` = v5).
@@ -34,9 +33,18 @@ const LZ4_FRAME_SIZE: u16 = 16384;
 
 /// Decode a binary KV3 DATA payload into a [`Value`] tree.
 pub(super) fn decode(data: &[u8]) -> Result<Value, DecodeError> {
+    decode_flagged(data).map(|(value, _)| value)
+}
+
+pub(super) fn decode_flagged(data: &[u8]) -> Result<(Value, ValueFlags), DecodeError> {
+    if data.get(..4) == Some(&MAGIC_LEGACY.to_le_bytes()[..]) {
+        return super::legacy::decode(data);
+    }
     with_root(data, |ctx| {
-        let (root_type, _flag) = read_type(ctx)?;
-        read_value(ctx, root_type)
+        let (root_type, flag) = read_type(ctx)?;
+        let mut flags = ValueFlags::new();
+        let value = read_value(ctx, root_type, flag, &mut Vec::new(), &mut flags)?;
+        Ok((value, flags))
     })
 }
 
@@ -56,6 +64,18 @@ pub(super) fn decode_wire(data: &[u8]) -> Result<Document, DecodeError> {
     })
 }
 
+/// Validate the binary magic and return the supported encoding version.
+pub(super) fn version(data: &[u8]) -> Result<u32, DecodeError> {
+    let mut h = Cursor::new(data);
+    let magic = h.u32()?;
+    let version = magic & 0xFF;
+    if magic & 0xFFFF_FF00 != MAGIC_BASE || !(1..=5).contains(&version) {
+        return Err(DecodeError::UnsupportedKv3(magic));
+    }
+
+    Ok(version)
+}
+
 /// Parse the header, decompress the buffers, carve the typed lanes, then hand
 /// `read` the context positioned at the root type byte.
 #[allow(clippy::too_many_lines)]
@@ -63,17 +83,9 @@ fn with_root<T>(
     data: &[u8],
     read: impl FnOnce(&mut Ctx) -> Result<T, DecodeError>,
 ) -> Result<T, DecodeError> {
+    let version = version(data)?;
     let mut h = Cursor::new(data);
-    let magic = h.u32()?;
-    if magic == MAGIC_LEGACY {
-        return Err(DecodeError::UnsupportedKv3(magic));
-    }
-    let version = magic & 0xFF;
-    if magic & 0xFFFF_FF00 != MAGIC_BASE || !(1..=5).contains(&version) {
-        return Err(DecodeError::UnsupportedKv3(magic));
-    }
-
-    let _format_guid = h.bytes(16)?;
+    h.bytes(20)?; // magic + format GUID
     let compression = h.u32()?;
 
     // Header counts. Field presence is version-gated exactly as in VRF.
@@ -595,9 +607,18 @@ fn read_type(ctx: &mut Ctx) -> Result<(u8, u8), DecodeError> {
     Ok((databyte, flag))
 }
 
-#[allow(clippy::wildcard_imports)]
-fn read_value(ctx: &mut Ctx, datatype: u8) -> Result<Value, DecodeError> {
+#[allow(clippy::wildcard_imports, clippy::too_many_lines)]
+fn read_value(
+    ctx: &mut Ctx,
+    datatype: u8,
+    flag: u8,
+    path: &mut Vec<Seg>,
+    flags: &mut ValueFlags,
+) -> Result<Value, DecodeError> {
     use node::*;
+    if flag != 0 {
+        flags.insert(path.clone(), flag);
+    }
     match datatype {
         NULL => Ok(Value::Null),
         BOOLEAN_TRUE => Ok(Value::Bool(true)),
@@ -606,7 +627,10 @@ fn read_value(ctx: &mut Ctx, datatype: u8) -> Result<Value, DecodeError> {
         INT64_ONE => Ok(Value::Int(1)),
         DOUBLE_ZERO => Ok(Value::Double(0.0)),
         DOUBLE_ONE => Ok(Value::Double(1.0)),
+        UINT32_ZERO => Ok(Value::UInt(0)),
+        UINT32_ONE => Ok(Value::UInt(1)),
         BOOLEAN => Ok(Value::Bool(ctx.main.b1.u8()? == 1)),
+        INT8 => Ok(Value::Int(i64::from(ctx.main.b1.u8()? as i8))),
         INT32_AS_BYTE => Ok(Value::Int(i64::from(ctx.main.b1.u8()?))),
         INT16 => Ok(Value::Int(i64::from(ctx.main.b2.u16()? as i16))),
         UINT16 => Ok(Value::UInt(u64::from(ctx.main.b2.u16()?))),
@@ -623,9 +647,11 @@ fn read_value(ctx: &mut Ctx, datatype: u8) -> Result<Value, DecodeError> {
         ARRAY => {
             let n = ctx.main.b4.u32()?;
             let mut items = Vec::with_capacity(n as usize);
-            for _ in 0..n {
-                let (t, _f) = read_type(ctx)?;
-                items.push(read_value(ctx, t)?);
+            for i in 0..n {
+                let (t, f) = read_type(ctx)?;
+                path.push(Seg::Index(i as usize));
+                items.push(read_value(ctx, t, f, path, flags)?);
+                path.pop();
             }
             Ok(Value::Array(items))
         }
@@ -635,21 +661,26 @@ fn read_value(ctx: &mut Ctx, datatype: u8) -> Result<Value, DecodeError> {
             } else {
                 ctx.main.b4.u32()?
             };
-            let (sub, _f) = read_type(ctx)?;
+            let (sub, f) = read_type(ctx)?;
             let mut items = Vec::with_capacity(n as usize);
-            for _ in 0..n {
-                items.push(read_value(ctx, sub)?);
+            for i in 0..n {
+                path.push(Seg::Index(i as usize));
+                items.push(read_value(ctx, sub, f, path, flags)?);
+                path.pop();
             }
             Ok(Value::Array(items))
         }
         ARRAY_TYPE_AUXILIARY_BUFFER => {
             let n = u32::from(ctx.main.b1.u8()?);
-            let (sub, _f) = read_type(ctx)?;
+            let (sub, f) = read_type(ctx)?;
             std::mem::swap(&mut ctx.main, &mut ctx.aux);
             let mut items = Vec::with_capacity(n as usize);
             let mut err = None;
-            for _ in 0..n {
-                match read_value(ctx, sub) {
+            for i in 0..n {
+                path.push(Seg::Index(i as usize));
+                let item = read_value(ctx, sub, f, path, flags);
+                path.pop();
+                match item {
                     Ok(v) => items.push(v),
                     Err(e) => {
                         err = Some(e);
@@ -671,10 +702,13 @@ fn read_value(ctx: &mut Ctx, datatype: u8) -> Result<Value, DecodeError> {
             };
             let mut pairs = Vec::with_capacity(n as usize);
             for _ in 0..n {
-                let (vt, _f) = read_type(ctx)?;
+                let (vt, f) = read_type(ctx)?;
                 let id = ctx.main.b4.u32()? as i32;
                 let name = lookup_string(ctx, id)?;
-                pairs.push((name, read_value(ctx, vt)?));
+                path.push(Seg::Key(name.clone()));
+                let value = read_value(ctx, vt, f, path, flags)?;
+                path.pop();
+                pairs.push((name, value));
             }
             Ok(Value::Object(pairs))
         }
@@ -716,10 +750,10 @@ fn read_node(ctx: &mut Ctx) -> Result<Node, DecodeError> {
 fn read_val(ctx: &mut Ctx, tag: u8) -> Result<Val, DecodeError> {
     use node::*;
     Ok(match tag {
-        NULL | BOOLEAN_TRUE | BOOLEAN_FALSE | INT64_ZERO | INT64_ONE | DOUBLE_ZERO | DOUBLE_ONE => {
-            Val::Implied
-        }
+        NULL | BOOLEAN_TRUE | BOOLEAN_FALSE | INT64_ZERO | INT64_ONE | DOUBLE_ZERO | DOUBLE_ONE
+        | UINT32_ZERO | UINT32_ONE => Val::Implied,
         BOOLEAN => Val::Bool(ctx.main.b1.u8()?),
+        INT8 => Val::Int(i64::from(ctx.main.b1.u8()? as i8)),
         INT32_AS_BYTE => Val::Int(i64::from(ctx.main.b1.u8()?)),
         INT16 => Val::Int(i64::from(ctx.main.b2.u16()? as i16)),
         UINT16 => Val::UInt(u64::from(ctx.main.b2.u16()?)),
@@ -940,4 +974,23 @@ fn read_u32_at(buf: &[u8], at: usize) -> Result<u32, DecodeError> {
 
 fn usize_of(v: i64) -> Result<usize, DecodeError> {
     usize::try_from(v).map_err(|_| DecodeError::Kv3("negative count"))
+}
+
+#[test]
+fn unsigned_constants_need_no_value_lane() {
+    for (original, tag, expected) in [
+        (Value::Bool(false), node::UINT32_ZERO, Value::UInt(0)),
+        (Value::Bool(true), node::UINT32_ONE, Value::UInt(1)),
+    ] {
+        // Boolean constants also have no payload. Replace the root type byte
+        // immediately before the trailer to exercise the compact uint encoding.
+        let mut bytes = super::encode(&original, &super::Format([0; 16]));
+        let type_offset = bytes.len() - 5;
+        assert!(matches!(
+            bytes[type_offset],
+            node::BOOLEAN_FALSE | node::BOOLEAN_TRUE
+        ));
+        bytes[type_offset] = tag;
+        assert_eq!(decode(&bytes).unwrap(), expected);
+    }
 }

@@ -319,10 +319,9 @@ fn layout_reference_value_node(src: &str) -> Result<Value> {
 fn layout_reference_node(src: &str) -> Option<Value> {
     let (node_type, name) = if let Some(path) = src.strip_prefix("s2r://") {
         ("REFERENCE_COMPILED", path)
-    } else if let Some(path) = src.strip_prefix("file://") {
-        ("REFERENCE_PASSTHROUGH", path)
     } else {
-        return None;
+        let path = src.strip_prefix("file://")?;
+        ("REFERENCE_PASSTHROUGH", path)
     };
     Some(Value::Object(vec![
         ("eType".to_owned(), Value::String(node_type.to_owned())),

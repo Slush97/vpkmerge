@@ -90,8 +90,8 @@ fn canonical_val(tag: u8, flag: Option<u8>, val: &Val) -> Node {
         Val::Implied => match tag {
             BOOLEAN_TRUE => (BOOLEAN_TRUE, Val::Implied),
             BOOLEAN_FALSE => (BOOLEAN_FALSE, Val::Implied),
-            INT64_ZERO => (INT64, Val::Int(0)),
-            INT64_ONE => (INT64, Val::Int(1)),
+            INT64_ZERO | UINT32_ZERO => (INT64, Val::Int(0)),
+            INT64_ONE | UINT32_ONE => (INT64, Val::Int(1)),
             DOUBLE_ZERO => (DOUBLE, Val::F64(0.0)),
             DOUBLE_ONE => (DOUBLE, Val::F64(1.0)),
             _ => (NULL, Val::Implied),
@@ -266,8 +266,8 @@ fn write_scalar(out: &mut String, tag: u8, val: &Val) {
         Val::Implied => out.push_str(match tag {
             BOOLEAN_TRUE => "true",
             BOOLEAN_FALSE => "false",
-            INT64_ZERO => "0",
-            INT64_ONE => "1",
+            INT64_ZERO | UINT32_ZERO => "0",
+            INT64_ONE | UINT32_ONE => "1",
             DOUBLE_ZERO => "0.0",
             DOUBLE_ONE => "1.0",
             _ => "null",

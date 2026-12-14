@@ -23,6 +23,7 @@ use super::rewrap::{
     decompress_v5_working, is_blobbed_lz4_v5, reassemble_blobbed_v5, rewrap_uncompressed,
 };
 use super::types::Value;
+use super::ValueFlags;
 use crate::error::DecodeError;
 
 const B1: usize = 0;
@@ -75,7 +76,7 @@ pub fn neutralize_draw_calls(
 }
 
 /// One step of a KV3 path: an object member key or an array element index.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Seg {
     /// Descend into the object member with this name.
     Key(String),
@@ -302,6 +303,103 @@ pub fn set_floats(block: &[u8], edits: &[(Vec<Seg>, f32)]) -> Result<Vec<u8>, De
     Ok(out)
 }
 
+/// Sets real-number fields located by KV3 path, in place, whichever width each
+/// one is stored at: a `FLOAT` takes the value rounded to f32, a `DOUBLE` takes
+/// it as is, and a tagless `DOUBLE_ZERO`/`DOUBLE_ONE` (no stored bytes; the value
+/// is the type id) flips between the two. The same field can be stored either
+/// way: the game's hero models keep attachment vectors as f32, while models
+/// built with other tools carry f64. Like [`set_doubles`], a blobbed LZ4 v5 block
+/// is patched on a decompressed copy and re-emitted compressed; anything else is
+/// re-wrapped uncompressed, every byte but the edited values preserved.
+///
+/// Errors if the block is not v4/v5, if any path is missing / not a real number
+/// / ambiguous, or if a tagless field would need a value other than 0.0 or 1.0
+/// (giving it stored bytes is a structural edit). A typed array whose subtype
+/// is tagless shares that one type byte between its elements, so none of them
+/// can change.
+pub fn set_reals(block: &[u8], edits: &[(Vec<Seg>, f64)]) -> Result<Vec<u8>, DecodeError> {
+    let blobbed = is_blobbed_lz4_v5(block);
+    let mut out = if blobbed {
+        decompress_v5_working(block)?
+    } else {
+        rewrap_uncompressed(block)?
+    };
+    let version = u32_at(&out, 0)? & 0xFF;
+    let min_header = if version == 5 { 120 } else { 72 };
+    if out.len() < min_header || (version != 4 && version != 5) {
+        return Err(DecodeError::Kv3("real patch requires KV3 v4 or v5"));
+    }
+
+    let targets: Vec<&[Seg]> = edits.iter().map(|(p, _)| p.as_slice()).collect();
+    let (floats, doubles, tagless) = {
+        let mut w = PathWalk::new(&out, &targets)?;
+        let root = w.read_type()?;
+        w.value(root)?;
+        (w.float_hits, w.double_hits, w.double_type_hits)
+    };
+
+    for i in 0..edits.len() {
+        let n = floats.iter().filter(|h| h.edit == i).count()
+            + doubles.iter().filter(|h| h.edit == i).count()
+            + tagless.iter().filter(|h| h.edit == i).count();
+        match n {
+            1 => {}
+            0 => {
+                return Err(DecodeError::Kv3(
+                    "real patch path not found or not a float/double",
+                ))
+            }
+            _ => {
+                return Err(DecodeError::Kv3(
+                    "real patch path is ambiguous (matched more than one field)",
+                ))
+            }
+        }
+    }
+
+    for h in &floats {
+        #[allow(clippy::cast_possible_truncation)]
+        let bytes = (edits[h.edit].1 as f32).to_le_bytes();
+        out.get_mut(h.offset..h.offset + 4)
+            .ok_or(DecodeError::Kv3("real patch offset out of range"))?
+            .copy_from_slice(&bytes);
+    }
+    for h in &doubles {
+        out.get_mut(h.offset..h.offset + 8)
+            .ok_or(DecodeError::Kv3("real patch offset out of range"))?
+            .copy_from_slice(&edits[h.edit].1.to_le_bytes());
+    }
+    for h in &tagless {
+        let b = out
+            .get_mut(h.offset)
+            .ok_or(DecodeError::Kv3("real patch offset out of range"))?;
+        let want = match edits[h.edit].1 {
+            0.0 => node::DOUBLE_ZERO,
+            1.0 => node::DOUBLE_ONE,
+            _ => {
+                return Err(DecodeError::Kv3(
+                    "tagless double field can only be set to 0.0 or 1.0 in place",
+                ))
+            }
+        };
+        if *b & 0x3F == want {
+            continue;
+        }
+        if h.shared {
+            return Err(DecodeError::Kv3(
+                "tagless typed-array element cannot change without its siblings",
+            ));
+        }
+        *b = (*b & 0xC0) | want;
+    }
+
+    if blobbed {
+        reassemble_blobbed_v5(block, &out)
+    } else {
+        Ok(out)
+    }
+}
+
 /// Sets `STRING` fields located by KV3 path by redirecting the field's string id
 /// to another string already present in the same KV3 string table.
 ///
@@ -473,6 +571,26 @@ pub fn insert_array_element_adding(
     index: usize,
     value: &Value,
 ) -> Result<Vec<u8>, DecodeError> {
+    insert_array_element_adding_flagged(block, array_path, index, value, &ValueFlags::new())
+}
+
+/// [`insert_array_element_adding`] for a value whose members carry semantic
+/// flags, such as a resource reference. `flags` maps paths inside `value` to
+/// the flag each member is written with; a member without an entry is written
+/// plain. A copy of an existing element takes its flags from
+/// [`decode_flagged`](super::decode_flagged), with the element's own path
+/// stripped from each key.
+///
+/// The engine refuses a resource reference stored as a plain string ("Tried to
+/// load resource reference from a value without a resource reference specific
+/// type"), so a copied draw call needs its material's flag.
+pub fn insert_array_element_adding_flagged(
+    block: &[u8],
+    array_path: &[Seg],
+    index: usize,
+    value: &Value,
+    flags: &ValueFlags,
+) -> Result<Vec<u8>, DecodeError> {
     // A block that carries (or will carry, because the inserted value holds a
     // `Value::Binary`) a binary-blob section takes the compressed v5 path: the
     // engine misreads uncompressed blob framing (stale LZ4 frame table; the
@@ -480,7 +598,7 @@ pub fn insert_array_element_adding(
     // must stay in the native LZ4 form.
     let has_blobs = block.len() >= 60 && i32_at(block, 56)? != 0;
     if has_blobs || value_contains_blob(value) {
-        return insert_array_element_blob_aware(block, array_path, index, value);
+        return insert_array_element_blob_aware(block, array_path, index, value, flags);
     }
 
     let out = rewrap_uncompressed(block)?;
@@ -514,7 +632,7 @@ pub fn insert_array_element_adding(
             ));
         }
     }
-    let encoded = encode_insert_value(value, version, &strings, include_root_type)?;
+    let encoded = encode_insert_value(value, version, &strings, include_root_type, flags)?;
 
     match version {
         5 => rebuild_v5_with_insert(&with_strings, &site, &encoded),
@@ -587,7 +705,8 @@ pub fn insert_object_member_adding(
 
     // A member is: value type byte(s) in the types lane, the member name id in
     // b4 (read before the value's own b4 data), then the value's lane bytes.
-    let mut encoded = encode_insert_value_flagged(value, version, &strings, true, flags)?;
+    let flag_map: ValueFlags = flags.iter().cloned().collect();
+    let mut encoded = encode_insert_value(value, version, &strings, true, &flag_map)?;
     let mut b4 = key_id.to_le_bytes().to_vec();
     b4.extend_from_slice(&encoded.b4);
     encoded.b4 = b4;
@@ -679,6 +798,7 @@ fn insert_array_element_blob_aware(
     array_path: &[Seg],
     index: usize,
     value: &Value,
+    flags: &ValueFlags,
 ) -> Result<Vec<u8>, DecodeError> {
     const HEADER: usize = 120;
     if block.len() < HEADER {
@@ -725,7 +845,7 @@ fn insert_array_element_blob_aware(
             ));
         }
     }
-    let encoded = encode_insert_value(value, 5, &strings, include_root_type)?;
+    let encoded = encode_insert_value(value, 5, &strings, include_root_type, flags)?;
     let rebuilt = rebuild_v5_with_insert(&with_strings, &site, &encoded)?;
 
     finalize_blob_block(block, &rebuilt, blob_index, &encoded.blobs)
@@ -964,21 +1084,7 @@ fn encode_insert_value(
     version: u32,
     strings: &[String],
     include_root_type: bool,
-) -> Result<EncodedInsert, DecodeError> {
-    encode_insert_value_flagged(value, version, strings, include_root_type, &[])
-}
-
-/// Like [`encode_insert_value`], but strings at the listed subtree paths
-/// (relative to `value`'s root) are written with the given KV3 value flag
-/// (`0x80`-marked type byte + flag byte, e.g. `1` = `Resource`). This is how
-/// resource-handle strings (`CStrongHandle` fields like a model's
-/// `m_animGraph2Refs[].m_hGraph`) are stored in shipped assets.
-fn encode_insert_value_flagged(
-    value: &Value,
-    version: u32,
-    strings: &[String],
-    include_root_type: bool,
-    flags: &[(Vec<Seg>, u8)],
+    flags: &ValueFlags,
 ) -> Result<EncodedInsert, DecodeError> {
     let mut enc = InsertEncoder {
         version,
@@ -1002,7 +1108,9 @@ fn encode_insert_value_flagged(
 struct InsertEncoder<'a> {
     version: u32,
     strings: &'a [String],
-    flags: &'a [(Vec<Seg>, u8)],
+    /// Semantic flags by path inside the inserted value.
+    flags: &'a ValueFlags,
+    /// Where the encoder is inside the inserted value.
     path: Vec<Seg>,
     out: EncodedInsert,
 }
@@ -1020,30 +1128,42 @@ impl InsertEncoder<'_> {
             .map_err(|_| DecodeError::Kv3("string table id does not fit u32"))
     }
 
+    fn child_flag(&mut self, seg: Seg) -> u8 {
+        self.path.push(seg);
+        let flag = self.flags.get(&self.path).copied().unwrap_or(0);
+        self.path.pop();
+        flag
+    }
+
     #[allow(clippy::wildcard_imports, clippy::cast_possible_truncation)]
     fn value(&mut self, value: &Value, include_type: bool) -> Result<(), DecodeError> {
         use node::*;
-        let t = value_wire_type(value);
-        let flag = self
-            .flags
-            .iter()
-            .find(|(p, _)| p.as_slice() == self.path.as_slice())
-            .map(|&(_, f)| f);
+        let mut t = value_wire_type(value);
+        // A typed array shares one subtype+flag byte across all elements; fall
+        // back to untyped ARRAY if elements carry differing semantic flags.
+        if include_type && t == ARRAY_TYPE_BYTE_LENGTH {
+            if let Value::Array(items) = value {
+                let first_flag = self.child_flag(Seg::Index(0));
+                if (1..items.len()).any(|i| self.child_flag(Seg::Index(i)) != first_flag) {
+                    t = ARRAY;
+                }
+            }
+        }
         if include_type {
-            if let Some(f) = flag {
-                self.out.types.push(t | 0x80);
-                self.out.types.push(f);
-            } else {
-                self.out.types.push(t);
+            // A flagged type is the type with its high bit set, then the flag.
+            match self.flags.get(&self.path).copied().unwrap_or(0) {
+                0 => self.out.types.push(t),
+                flag => self.out.types.extend_from_slice(&[t | 0x80, flag]),
             }
         }
         match (t, value) {
             (
                 NULL | BOOLEAN_TRUE | BOOLEAN_FALSE | INT64_ZERO | INT64_ONE | DOUBLE_ZERO
-                | DOUBLE_ONE,
+                | DOUBLE_ONE | UINT32_ZERO | UINT32_ONE,
                 _,
             ) => {}
             (BOOLEAN, Value::Bool(b)) => self.out.b1.push(u8::from(*b)),
+            (INT8, Value::Int(i)) => self.out.b1.push(*i as i8 as u8),
             (INT32_AS_BYTE, Value::Int(i)) => self.out.b1.push(*i as u8),
             (INT16, Value::Int(i)) => self.out.b2.extend_from_slice(&(*i as i16).to_le_bytes()),
             (UINT16, Value::UInt(u)) => self.out.b2.extend_from_slice(&(*u as u16).to_le_bytes()),
@@ -1071,18 +1191,9 @@ impl InsertEncoder<'_> {
                 // ARRAY form for these fields (error model in game).
                 self.out.b1.push(items.len() as u8);
                 let sub = value_wire_type(&items[0]);
-                self.path.push(Seg::Index(0));
-                let sub_flag = self
-                    .flags
-                    .iter()
-                    .find(|(p, _)| p.as_slice() == self.path.as_slice())
-                    .map(|&(_, f)| f);
-                self.path.pop();
-                if let Some(f) = sub_flag {
-                    self.out.types.push(sub | 0x80);
-                    self.out.types.push(f);
-                } else {
-                    self.out.types.push(sub);
+                match self.child_flag(Seg::Index(0)) {
+                    0 => self.out.types.push(sub),
+                    flag => self.out.types.extend_from_slice(&[sub | 0x80, flag]),
                 }
                 for (i, item) in items.iter().enumerate() {
                     self.path.push(Seg::Index(i));
@@ -1341,9 +1452,9 @@ impl<'a> InsertWalk<'a> {
             INT32 | UINT32 | FLOAT | STRING => self.main[B4].pos += 4,
             INT64 | UINT64 | DOUBLE => self.main[B8].pos += 8,
             INT16 | UINT16 => self.main[B2].pos += 2,
-            INT32_AS_BYTE | BOOLEAN => self.main[B1].pos += 1,
+            INT8 | INT32_AS_BYTE | BOOLEAN => self.main[B1].pos += 1,
             NULL | BOOLEAN_TRUE | BOOLEAN_FALSE | INT64_ZERO | INT64_ONE | DOUBLE_ZERO
-            | DOUBLE_ONE | BINARY_BLOB => {}
+            | DOUBLE_ONE | UINT32_ZERO | UINT32_ONE | BINARY_BLOB => {}
             ARRAY => {
                 let count_offset = self.main[B4].at();
                 let n = self.lane_u32(B4)? as usize;
@@ -2063,6 +2174,10 @@ fn fit_scalar(value: i64, datatype: u8) -> Result<Vec<u8>, DecodeError> {
     use node::*;
     let too_big = || DecodeError::Kv3("scalar value does not fit the field's on-disk width");
     Ok(match datatype {
+        INT8 => i8::try_from(value)
+            .map_err(|_| too_big())?
+            .to_le_bytes()
+            .to_vec(),
         INT32_AS_BYTE => vec![u8::try_from(value).map_err(|_| too_big())?],
         INT16 => i16::try_from(value)
             .map_err(|_| too_big())?
@@ -2131,6 +2246,15 @@ struct IntTypeHit {
     offset: usize,
 }
 
+/// A located tagless real (`DOUBLE_ZERO` / `DOUBLE_ONE`), for [`set_reals`]: the
+/// real sibling of [`IntTypeHit`]. `offset` is the type byte. `shared` marks a
+/// typed-array subtype, whose one type byte stands for every element.
+struct DoubleTypeHit {
+    edit: usize,
+    offset: usize,
+    shared: bool,
+}
+
 /// Path-tracking sibling of [`Walk`]: walks the value tree (sharing [`lanes`]),
 /// maintaining the current KV3 path, and records each integer scalar whose path
 /// equals one of `targets`. Used by [`set_scalars`].
@@ -2150,6 +2274,7 @@ struct PathWalk<'a> {
     int_type_hits: Vec<IntTypeHit>,
     bool_hits: Vec<BoolHit>,
     double_hits: Vec<Hit>,
+    double_type_hits: Vec<DoubleTypeHit>,
     float_hits: Vec<Hit>,
     string_hits: Vec<Hit>,
 }
@@ -2172,6 +2297,7 @@ impl<'a> PathWalk<'a> {
             int_type_hits: Vec::new(),
             bool_hits: Vec::new(),
             double_hits: Vec::new(),
+            double_type_hits: Vec::new(),
             float_hits: Vec::new(),
             string_hits: Vec::new(),
         })
@@ -2250,6 +2376,21 @@ impl<'a> PathWalk<'a> {
         }
     }
 
+    /// Records a tagless real (`DOUBLE_ZERO`/`DOUBLE_ONE`) as a hit if its path
+    /// matches a target. `type_off` is the absolute offset of its type byte.
+    fn record_double_type(&mut self, datatype: u8, type_off: usize, shared: bool) {
+        if datatype != node::DOUBLE_ZERO && datatype != node::DOUBLE_ONE {
+            return;
+        }
+        if let Some(edit) = self.targets.iter().position(|t| self.path.as_slice() == *t) {
+            self.double_type_hits.push(DoubleTypeHit {
+                edit,
+                offset: type_off,
+                shared,
+            });
+        }
+    }
+
     /// Records a value-encoded bool (`BOOLEAN` + a 0/1 b1 byte) as a hit if its
     /// path matches a target. `value_off` is the absolute offset of the b1 byte.
     fn record_bool_value(&mut self, value_off: usize) {
@@ -2317,7 +2458,7 @@ impl<'a> PathWalk<'a> {
 
     /// Walks one value, advancing every cursor exactly as the reader does and
     /// pushing/popping `path` on each descent, recording matching scalars.
-    #[allow(clippy::wildcard_imports)] // node constants, mirroring reader::read_value
+    #[allow(clippy::wildcard_imports, clippy::too_many_lines)] // node constants, mirroring reader::read_value
     fn value(&mut self, datatype: u8) -> Result<(), DecodeError> {
         use node::*;
         match datatype {
@@ -2345,7 +2486,7 @@ impl<'a> PathWalk<'a> {
                 self.record(B2, datatype);
                 self.main[B2].pos += 2;
             }
-            INT32_AS_BYTE => {
+            INT8 | INT32_AS_BYTE => {
                 self.record(B1, datatype);
                 self.main[B1].pos += 1;
             }
@@ -2357,7 +2498,7 @@ impl<'a> PathWalk<'a> {
             // the separate blob region the reader pulls from), so it advances no
             // cursor here, like the tagless constants.
             NULL | BOOLEAN_TRUE | BOOLEAN_FALSE | INT64_ZERO | INT64_ONE | DOUBLE_ZERO
-            | DOUBLE_ONE | BINARY_BLOB => {}
+            | DOUBLE_ONE | UINT32_ZERO | UINT32_ONE | BINARY_BLOB => {}
             ARRAY => {
                 let n = self.lane_u32(B4)?;
                 for i in 0..n {
@@ -2366,34 +2507,41 @@ impl<'a> PathWalk<'a> {
                     self.path.push(Seg::Index(i as usize));
                     self.record_bool_type(t, type_off);
                     self.record_int_type(t, type_off);
+                    self.record_double_type(t, type_off, false);
                     self.value(t)?;
                     self.path.pop();
                 }
             }
             ARRAY_TYPED => {
                 let n = self.lane_u32(B4)?;
+                let sub_off = self.types.at();
                 let sub = self.read_type()?;
                 for i in 0..n {
                     self.path.push(Seg::Index(i as usize));
+                    self.record_double_type(sub, sub_off, true);
                     self.value(sub)?;
                     self.path.pop();
                 }
             }
             ARRAY_TYPE_BYTE_LENGTH => {
                 let n = u32::from(self.lane_u8(B1)?);
+                let sub_off = self.types.at();
                 let sub = self.read_type()?;
                 for i in 0..n {
                     self.path.push(Seg::Index(i as usize));
+                    self.record_double_type(sub, sub_off, true);
                     self.value(sub)?;
                     self.path.pop();
                 }
             }
             ARRAY_TYPE_AUXILIARY_BUFFER => {
                 let n = u32::from(self.lane_u8(B1)?);
+                let sub_off = self.types.at();
                 let sub = self.read_type()?;
                 std::mem::swap(&mut self.main, &mut self.aux);
                 for i in 0..n {
                     self.path.push(Seg::Index(i as usize));
+                    self.record_double_type(sub, sub_off, true);
                     self.value(sub)?;
                     self.path.pop();
                 }
@@ -2414,6 +2562,7 @@ impl<'a> PathWalk<'a> {
                     self.path.push(Seg::Key(self.key(id).to_string()));
                     self.record_bool_type(vt, type_off);
                     self.record_int_type(vt, type_off);
+                    self.record_double_type(vt, type_off, false);
                     self.value(vt)?;
                     self.path.pop();
                 }
@@ -2737,8 +2886,8 @@ impl<'a> Walk<'a> {
                 }
                 self.main[B2].pos += 2;
             }
-            INT32_AS_BYTE | BOOLEAN => {
-                if record && datatype == INT32_AS_BYTE {
+            INT8 | INT32_AS_BYTE | BOOLEAN => {
+                if record && matches!(datatype, INT8 | INT32_AS_BYTE) {
                     self.patches.push((self.main[B1].at(), 1));
                 }
                 self.main[B1].pos += 1;
@@ -2747,7 +2896,7 @@ impl<'a> Walk<'a> {
                 self.main[B4].pos += 4;
             }
             NULL | BOOLEAN_TRUE | BOOLEAN_FALSE | INT64_ZERO | INT64_ONE | DOUBLE_ZERO
-            | DOUBLE_ONE => {}
+            | DOUBLE_ONE | UINT32_ZERO | UINT32_ONE => {}
             ARRAY => {
                 let n = self.lane_u32(B4)?;
                 for i in 0..n {
@@ -3064,12 +3213,11 @@ mod tests {
         let attrs: Vec<String> = tree
             .get("m_renderAttributesUsed")
             .and_then(Value::as_array)
-            .map(|a| {
+            .map_or_default(|a| {
                 a.iter()
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let Some(Value::Binary(old)) = tree
             .get("m_dynamicParams")
             .and_then(Value::as_array)
@@ -3574,5 +3722,241 @@ mod tests {
         );
         assert_eq!(pairs[2].0, "m_morphicTestRefs");
         assert_eq!(pairs[2].1, value);
+    }
+
+    /// An inserted copy keeps the flags of the element it copies, here the
+    /// resource-reference flag on a material path, and no other value gains
+    /// or loses one.
+    #[test]
+    fn insert_array_element_keeps_the_flags_it_is_given() {
+        let format = crate::kv3::Format::from_payload(&gigawatt_data()).expect("format");
+        let draw = |material: &str| {
+            Value::Object(vec![
+                (
+                    "m_material".to_string(),
+                    Value::String(material.to_string()),
+                ),
+                ("m_nIndexCount".to_string(), Value::Int(300)),
+            ])
+        };
+        let tree = Value::Object(vec![(
+            "m_drawCalls".to_string(),
+            Value::Array(vec![draw("a.vmat")]),
+        )]);
+        let path = vec![Seg::Key("m_drawCalls".to_string())];
+        let material = |index: usize| {
+            vec![
+                Seg::Key("m_drawCalls".to_string()),
+                Seg::Index(index),
+                Seg::Key("m_material".to_string()),
+            ]
+        };
+        let mut flags = crate::kv3::ValueFlags::new();
+        flags.insert(material(0), 1);
+        let block = crate::kv3::encode_flagged(&tree, &format, &flags);
+
+        let mut copy_flags = crate::kv3::ValueFlags::new();
+        copy_flags.insert(vec![Seg::Key("m_material".to_string())], 1);
+        let patched =
+            insert_array_element_adding_flagged(&block, &path, 1, &draw("b.vmat"), &copy_flags)
+                .expect("flagged insert");
+        let (new_tree, new_flags) = crate::kv3::decode_flagged(&patched).expect("decode");
+        let mut expect = tree.clone();
+        insert_at_array(&mut expect, &path, 1, draw("b.vmat"));
+        assert_eq!(new_tree, expect);
+        flags.insert(material(1), 1);
+        assert_eq!(new_flags, flags);
+
+        // Without flags the copy is a plain string, as before.
+        let plain = insert_array_element_adding(&block, &path, 1, &draw("b.vmat")).expect("insert");
+        let (_, plain_flags) = crate::kv3::decode_flagged(&plain).expect("decode");
+        assert!(!plain_flags.contains_key(&material(1)));
+        assert!(plain_flags.contains_key(&material(0)));
+    }
+
+    fn obj(pairs: &[(&str, Value)]) -> Value {
+        Value::Object(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    /// A v4 block using the node types current game models carry: `z`/`o` as
+    /// tagless `UINT32_ZERO`/`UINT32_ONE`, `b` as `INT8` (-2), between plain
+    /// strings. The encoder emits none of them, so it encodes tagless int 0/1 in
+    /// their place and rewrites the type bytes. `INT8` also needs its byte in the
+    /// 1-byte lane, which opens the body and pushes the 4-byte lane to offset 4.
+    fn block_with_new_node_types() -> Vec<u8> {
+        let tree = obj(&[
+            ("z", Value::Int(0)),
+            ("o", Value::Int(1)),
+            ("b", Value::Int(0)),
+            ("s", Value::String("a".into())),
+            ("t", Value::String("b".into())),
+        ]);
+        let mut v4 = crate::kv3::encode(&tree, &crate::kv3::Format([0; 16]));
+        let (types_end, header) = (v4.len() - 4, 72);
+        let types = &mut v4[types_end - 6..types_end];
+        assert_eq!(
+            types,
+            [
+                node::OBJECT,
+                node::INT64_ZERO,
+                node::INT64_ONE,
+                node::INT64_ZERO,
+                node::STRING,
+                node::STRING
+            ]
+        );
+        types[1] = node::UINT32_ZERO;
+        types[2] = node::UINT32_ONE;
+        types[3] = node::INT8;
+
+        // The 4-byte lane is 36 bytes, so the encoder padded it by 4 to reach the
+        // 8-aligned strings. Moved to offset 4 it ends 8-aligned: drop that pad,
+        // and put the INT8 byte plus 3 alignment bytes up front. Size unchanged.
+        let b4_len = u32_at(&v4, 32).unwrap() as usize * 4;
+        assert_eq!(
+            (b4_len % 8, u32_at(&v4, 36).unwrap()),
+            (4, 0),
+            "36-byte b4, no b8"
+        );
+        let pad = header + b4_len;
+        assert_eq!(&v4[pad..pad + 4], [0; 4]);
+        v4.drain(pad..pad + 4);
+        v4.splice(header..header, [0xFE, 0, 0, 0]);
+        v4[28..32].copy_from_slice(&1u32.to_le_bytes());
+        v4
+    }
+
+    #[test]
+    fn decodes_uint32_zero_one_and_int8_nodes() {
+        let tree = crate::kv3::decode(&block_with_new_node_types()).unwrap();
+        assert_eq!(
+            tree,
+            obj(&[
+                ("z", Value::UInt(0)),
+                ("o", Value::UInt(1)),
+                ("b", Value::Int(-2)),
+                ("s", Value::String("a".into())),
+                ("t", Value::String("b".into())),
+            ])
+        );
+    }
+
+    #[test]
+    fn patch_walks_step_over_uint32_zero_one_and_int8_nodes() {
+        let block = block_with_new_node_types();
+        let renamed = set_strings(&block, &[(vec![Seg::Key("t".into())], "a".into())]).unwrap();
+        let rescaled = set_scalars(&renamed, &[(vec![Seg::Key("b".into())], -5)]).unwrap();
+        let tree = crate::kv3::decode(&rescaled).unwrap();
+        assert_eq!(tree.get("t"), Some(&Value::String("a".into())));
+        assert_eq!(tree.get("b"), Some(&Value::Int(-5)));
+        assert_eq!(tree.get("o"), Some(&Value::UInt(1)));
+        assert!(set_scalars(&block, &[(vec![Seg::Key("b".into())], 200)]).is_err());
+    }
+
+    fn reals(values: &[f64]) -> Value {
+        Value::Array(values.iter().copied().map(Value::Double).collect())
+    }
+
+    fn v_at(i: usize) -> Vec<Seg> {
+        vec![Seg::Key("v".into()), Seg::Index(i)]
+    }
+
+    /// A v4 block whose array `v` holds one real of each encoding, in order:
+    /// `FLOAT` (94.5), `DOUBLE` (0.1), tagless `DOUBLE_ZERO`, tagless `DOUBLE_ONE`.
+    /// The insert encoder picks the narrowest exact tag for each value.
+    fn block_with_every_real_encoding() -> Vec<u8> {
+        let tree = obj(&[("v", reals(&[])), ("k", Value::String("kept".into()))]);
+        let mut block = crate::kv3::encode(&tree, &crate::kv3::Format([0; 16]));
+        for (i, x) in [94.5, 0.1, 0.0, 1.0].into_iter().enumerate() {
+            block =
+                insert_array_element_adding(&block, &[Seg::Key("v".into())], i, &Value::Double(x))
+                    .unwrap();
+        }
+        block
+    }
+
+    #[test]
+    fn set_reals_writes_each_encoding_in_place() {
+        let block = block_with_every_real_encoding();
+        let float = |b: &[u8], i| set_floats(b, &[(v_at(i), 1.0)]).is_ok();
+        let double = |b: &[u8], i| set_doubles(b, &[(v_at(i), 1.0)]).is_ok();
+        assert!(float(&block, 0) && double(&block, 1) && !double(&block, 2));
+
+        let edits: Vec<(Vec<Seg>, f64)> = [7.25, 2.000_000_000_1, 1.0, 0.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| (v_at(i), x))
+            .collect();
+        let patched = set_reals(&block, &edits).unwrap();
+        assert_eq!(patched.len(), block.len(), "no field changed width");
+        assert_eq!(
+            crate::kv3::decode(&patched).unwrap(),
+            obj(&[
+                ("v", reals(&[7.25, 2.000_000_000_1, 1.0, 0.0])),
+                ("k", Value::String("kept".into())),
+            ])
+        );
+        let changed = block.iter().zip(&patched).filter(|(a, b)| a != b).count();
+        assert!(changed <= 4 + 8 + 1 + 1, "{changed} bytes changed");
+        assert!(float(&patched, 0) && double(&patched, 1), "widths kept");
+    }
+
+    fn refusal(block: &[u8], path: Vec<Seg>, value: f64) -> String {
+        set_reals(block, &[(path, value)]).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn set_reals_refuses_what_it_cannot_write_in_place() {
+        let block = block_with_every_real_encoding();
+        assert!(refusal(&block, v_at(2), 3.0).contains("0.0 or 1.0"));
+        assert!(refusal(&block, v_at(4), 1.0).contains("not found"));
+        assert!(refusal(&block, vec![Seg::Key("k".into())], 1.0).contains("not found"));
+        // Writing the value a tagless field already holds needs no bytes.
+        assert_eq!(
+            crate::kv3::decode(&set_reals(&block, &[(v_at(3), 1.0)]).unwrap()).unwrap(),
+            crate::kv3::decode(&block).unwrap()
+        );
+    }
+
+    /// `v` as a typed array of three tagless zeros: one `DOUBLE_ZERO` subtype
+    /// byte stands for every element. Built from the untyped encoding by turning
+    /// `ARRAY` into `ARRAY_TYPED` and dropping the two repeated element tags.
+    fn block_with_tagless_typed_array() -> Vec<u8> {
+        let tree = obj(&[("v", reals(&[0.0, 0.0, 0.0]))]);
+        let mut v4 = crate::kv3::encode(&tree, &crate::kv3::Format([0; 16]));
+        let types_end = v4.len() - 4;
+        let types = types_end - 5..types_end;
+        assert_eq!(
+            v4[types.clone()],
+            [
+                node::OBJECT,
+                node::ARRAY,
+                node::DOUBLE_ZERO,
+                node::DOUBLE_ZERO,
+                node::DOUBLE_ZERO
+            ]
+        );
+        v4[types.start + 1] = node::ARRAY_TYPED;
+        v4.drain(types.end - 2..types.end);
+        for o in [40, 48, 52] {
+            let shrunk = u32_at(&v4, o).unwrap() - 2;
+            v4[o..o + 4].copy_from_slice(&shrunk.to_le_bytes());
+        }
+        v4
+    }
+
+    #[test]
+    fn set_reals_never_changes_a_shared_tagless_subtype() {
+        let block = block_with_tagless_typed_array();
+        let before = crate::kv3::decode(&block).unwrap();
+        assert_eq!(before, obj(&[("v", reals(&[0.0, 0.0, 0.0]))]));
+        let same = set_reals(&block, &[(v_at(1), 0.0)]).unwrap();
+        assert_eq!(crate::kv3::decode(&same).unwrap(), before);
+        assert!(refusal(&block, v_at(1), 1.0).contains("siblings"));
     }
 }

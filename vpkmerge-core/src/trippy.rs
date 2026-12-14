@@ -34,6 +34,7 @@ pub const TRIPPY_STYLE_NAMES: &[&str] = &[
     "halftone",
     "lava",
     "vaporwave",
+    "moo",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,7 @@ pub enum TrippyStyle {
     Halftone,
     Lava,
     Vaporwave,
+    Moo,
 }
 
 impl TrippyStyle {
@@ -72,6 +74,7 @@ impl TrippyStyle {
             Self::Halftone => "halftone",
             Self::Lava => "lava",
             Self::Vaporwave => "vaporwave",
+            Self::Moo => "moo",
         }
     }
 
@@ -91,6 +94,7 @@ impl TrippyStyle {
             "halftone" | "popart" | "pop-art" | "comic" | "dots" => Ok(Self::Halftone),
             "lava" | "magma" | "molten" => Ok(Self::Lava),
             "vaporwave" | "synthwave" | "retrowave" | "outrun" => Ok(Self::Vaporwave),
+            "moo" | "cow" | "cowprint" => Ok(Self::Moo),
             other => anyhow::bail!(
                 "unknown trippy style {other:?}; expected one of {}",
                 TRIPPY_STYLE_NAMES.join(", ")
@@ -102,12 +106,16 @@ impl TrippyStyle {
 #[derive(Debug, Clone)]
 pub struct TrippySkinOptions {
     pub style: TrippyStyle,
+    /// Optional color stops for selected-part paint. Empty keeps the style's colors.
+    pub palette: Vec<[u8; 3]>,
     /// Texture blend, 0.0 = original texture, 1.0 = full generated pattern.
     pub intensity: f32,
     /// Hue/pattern phase offset, normalized 0..1.
     pub phase: f32,
     /// Runtime material scroll scale, 1.0 = Paradox prototype speed.
     pub scroll: f64,
+    /// Moo patch density multiplier. Rounded to whole periodic cell counts.
+    pub scale: f32,
     pub include_body: bool,
     pub include_weapons: bool,
 }
@@ -116,9 +124,11 @@ impl Default for TrippySkinOptions {
     fn default() -> Self {
         Self {
             style: TrippyStyle::Confetti,
+            palette: Vec::new(),
             intensity: 1.0,
             phase: 0.0,
             scroll: 1.0,
+            scale: 1.0,
             include_body: true,
             include_weapons: true,
         }
@@ -235,6 +245,46 @@ pub fn trippy_preview_sprite(
     n_frames: usize,
     size: u32,
 ) -> Result<Vec<u8>> {
+    trippy_preview_sprite_with_palette(style, phase, scroll, intensity, n_frames, size, &[])
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments
+)]
+pub fn trippy_preview_sprite_with_palette(
+    style: TrippyStyle,
+    phase: f32,
+    scroll: f32,
+    intensity: f32,
+    n_frames: usize,
+    size: u32,
+    palette: &[[u8; 3]],
+) -> Result<Vec<u8>> {
+    trippy_preview_sprite_scaled(
+        style, phase, scroll, intensity, n_frames, size, palette, 1.0,
+    )
+}
+
+/// Render a pattern sprite with the same Moo density used by the texture bake.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments
+)]
+pub fn trippy_preview_sprite_scaled(
+    style: TrippyStyle,
+    phase: f32,
+    scroll: f32,
+    intensity: f32,
+    n_frames: usize,
+    size: u32,
+    palette: &[[u8; 3]],
+    scale: f32,
+) -> Result<Vec<u8>> {
+    validate_pattern_palette(palette)?;
+    validate_pattern_scale(scale)?;
     let n_frames = n_frames.clamp(1, 48);
     let size = size.clamp(16, 512);
     let width = size * n_frames as u32;
@@ -251,6 +301,8 @@ pub fn trippy_preview_sprite(
             frame_phase,
             intensity,
             size,
+            palette,
+            scale,
         );
     }
 
@@ -270,7 +322,17 @@ fn trippy_preview_png(
     size: u32,
 ) -> Result<Vec<u8>> {
     let mut pixels = vec![255; (size as usize) * (size as usize) * 4];
-    paint_preview_tile(&mut pixels, size, 0, style, phase, intensity, size);
+    paint_preview_tile(
+        &mut pixels,
+        size,
+        0,
+        style,
+        phase,
+        intensity,
+        size,
+        &[],
+        1.0,
+    );
     let image = Image {
         width: size,
         height: size,
@@ -284,7 +346,8 @@ fn trippy_preview_png(
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
 )]
 fn paint_preview_tile(
     pixels: &mut [u8],
@@ -294,13 +357,15 @@ fn paint_preview_tile(
     phase: f32,
     intensity: f32,
     size: u32,
+    palette: &[[u8; 3]],
+    scale: f32,
 ) {
     let blend = intensity.clamp(0.0, 1.0);
     for y in 0..size {
         let v = y as f32 / size.max(1) as f32;
         for x in 0..size {
             let u = x as f32 / size.max(1) as f32;
-            let generated = trippy_pixel(style, u, v, phase);
+            let generated = pattern_pixel(style, u, v, phase, palette, scale, 1.0 / size as f32);
             let shade = checker_shade(x, y);
             let i = ((y * row_stride + x0 + x) * 4) as usize;
             for k in 0..3 {
@@ -330,6 +395,381 @@ struct TrippyTarget {
     placeholder: bool,
 }
 
+pub fn texture_info(vpk: &Path, base: Option<&Path>, entry: &str) -> Result<morphic::TextureInfo> {
+    let vpks = open_vpks(vpk, base)?;
+    let bytes =
+        read_entry(&vpks, &compiled_resource_path(entry)).context("Reading texture header")?;
+    Ok(morphic::inspect(&bytes)?)
+}
+
+/// Paint one material with an isolated texture so another part sharing its source stays unchanged.
+pub fn trippy_material_to_addon(
+    vpk: &Path,
+    base: Option<&Path>,
+    material: &str,
+    options: &TrippySkinOptions,
+    out: &Path,
+) -> Result<()> {
+    edit_material_to_addon(
+        vpk,
+        base,
+        material,
+        options,
+        &MaterialColorAdjustments::default(),
+        out,
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialColorAdjustments {
+    pub hue: f64,
+    pub saturation: f64,
+    pub brightness: f64,
+    /// Optional full-part paint color, applied to the base texture before the pattern and adjustments.
+    pub repaint: Option<[u8; 3]>,
+}
+
+impl Default for MaterialColorAdjustments {
+    fn default() -> Self {
+        Self {
+            hue: 0.0,
+            saturation: 1.0,
+            brightness: 1.0,
+            repaint: None,
+        }
+    }
+}
+
+#[allow(
+    clippy::many_single_char_names,
+    clippy::float_cmp,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn adjust_material_pixels(pixels: &mut [u8], value: &MaterialColorAdjustments) {
+    if value.hue == 0.0 && value.saturation == 1.0 && value.brightness == 1.0 {
+        return;
+    }
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let r = f64::from(pixel[0]) / 255.0;
+        let g = f64::from(pixel[1]) / 255.0;
+        let b = f64::from(pixel[2]) / 255.0;
+        let peak = r.max(g).max(b);
+        let delta = peak - r.min(g).min(b);
+        let hue = if delta == 0.0 {
+            0.0
+        } else if peak == r {
+            (g - b) / delta
+        } else if peak == g {
+            (b - r) / delta + 2.0
+        } else {
+            (r - g) / delta + 4.0
+        };
+        let hue = (hue / 6.0 + value.hue / 360.0).rem_euclid(1.0);
+        let saturation = (if peak == 0.0 { 0.0 } else { delta / peak } * value.saturation).min(1.0);
+        let brightness = (peak * value.brightness).min(1.0);
+        let chroma = brightness * saturation;
+        let x = chroma * (1.0 - (hue * 6.0 % 2.0 - 1.0).abs());
+        let m = brightness - chroma;
+        let rgb = if hue < 1.0 / 6.0 {
+            [chroma, x, 0.0]
+        } else if hue < 2.0 / 6.0 {
+            [x, chroma, 0.0]
+        } else if hue < 3.0 / 6.0 {
+            [0.0, chroma, x]
+        } else if hue < 4.0 / 6.0 {
+            [0.0, x, chroma]
+        } else if hue < 5.0 / 6.0 {
+            [x, 0.0, chroma]
+        } else {
+            [chroma, 0.0, x]
+        };
+        for channel in 0..3 {
+            pixel[channel] = ((rgb[channel] + m) * 255.0).round() as u8;
+        }
+    }
+}
+
+fn luminance(pixel: [u8; 4]) -> f64 {
+    (0.2126 * f64::from(pixel[0]) + 0.7152 * f64::from(pixel[1]) + 0.0722 * f64::from(pixel[2]))
+        / 255.0
+}
+
+/// Paint the selected part with `target` while keeping its light and dark detail and its alpha.
+///
+/// Detail is relative to the painted texels' mean luminance (weighted by `weights`, one byte per
+/// texel, when only an area is painted), so the area averages to the picked color even on a dark
+/// texture. Grimoire's preview (`repaintSkinPixels`) uses the same formula.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn repaint_material_pixels(pixels: &mut [u8], target: [u8; 3], weights: Option<&[u8]>) {
+    let texels = pixels.as_chunks::<4>().0;
+    let (sum, total) =
+        texels
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(sum, total), (index, pixel)| {
+                let weight = weights.map_or(1.0, |weights| f64::from(weights[index]) / 255.0);
+                (sum + luminance(*pixel) * weight, total + weight)
+            });
+    let mean = if total > 0.0 { sum / total } else { 0.5 };
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let detail = (1.0 + 0.5 * (luminance(*pixel) - mean)).clamp(0.5, 1.5);
+        for channel in 0..3 {
+            pixel[channel] = (f64::from(target[channel]) * detail).round().min(255.0) as u8;
+        }
+    }
+}
+
+/// A white-on-black mask PNG as one weight byte per texel of a `width` x `height` texture.
+fn mask_weights(mask: &[u8], width: u32, height: u32) -> Result<image::GrayImage> {
+    let decoded = image::load_from_memory_with_format(mask, image::ImageFormat::Png)
+        .context("Decoding region mask PNG")?
+        .to_luma8();
+    Ok(if decoded.dimensions() == (width, height) {
+        decoded
+    } else {
+        image::imageops::resize(
+            &decoded,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        )
+    })
+}
+
+/// Paint a selected part's color texture. The full-part paint goes on the base first so a
+/// pattern keeps its own colors on top; the color adjustments then apply to the result.
+fn paint_material_image(
+    image: &mut Image,
+    options: &TrippySkinOptions,
+    color: &MaterialColorAdjustments,
+    weights: Option<&[u8]>,
+) -> Result<()> {
+    let ImageData::Rgba8(pixels) = &mut image.data else {
+        anyhow::bail!("Selected color texture is not RGBA8");
+    };
+    if let Some(target) = color.repaint {
+        repaint_material_pixels(pixels, target, weights);
+    }
+    paint_image_with_palette(
+        image,
+        options.style,
+        options.phase,
+        options.intensity,
+        &options.palette,
+        options.scale,
+    )?;
+    if let ImageData::Rgba8(pixels) = &mut image.data {
+        adjust_material_pixels(pixels, color);
+    }
+    Ok(())
+}
+
+pub fn edit_material_to_addon(
+    vpk: &Path,
+    base: Option<&Path>,
+    material: &str,
+    options: &TrippySkinOptions,
+    color: &MaterialColorAdjustments,
+    out: &Path,
+) -> Result<()> {
+    edit_material_region_to_addon(vpk, base, material, options, color, None, out)
+}
+
+/// Blend `painted` over `original` through a white-on-black `mask`, keeping the original alpha.
+///
+/// The mask is resized to the texture, so a renderer can bake it at any resolution. Hero
+/// color maps keep a mask in alpha, so only RGB takes the edit.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn blend_material_region(original: &Image, painted: &mut Image, mask: &[u8]) -> Result<()> {
+    let (ImageData::Rgba8(source), ImageData::Rgba8(pixels)) = (&original.data, &mut painted.data)
+    else {
+        anyhow::bail!("Selected color texture is not RGBA8");
+    };
+    anyhow::ensure!(
+        (original.width, original.height) == (painted.width, painted.height),
+        "Region mask texture sizes differ"
+    );
+    let weights = mask_weights(mask, painted.width, painted.height)?;
+    for ((pixel, source), weight) in pixels
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(source.as_chunks::<4>().0)
+        .zip(weights.as_raw())
+    {
+        let weight = f32::from(*weight) / 255.0;
+        for channel in 0..3 {
+            let from = f32::from(source[channel]);
+            pixel[channel] = (from + (f32::from(pixel[channel]) - from) * weight).round() as u8;
+        }
+        pixel[3] = source[3];
+    }
+    Ok(())
+}
+
+/// Edit one material's isolated color texture, limited to `mask` when one is given.
+///
+/// A masked edit leaves material-wide parameters alone: a region cannot scroll on its own,
+/// and neutralizing the tint for a region's paint would recolor the rest of the part.
+#[allow(clippy::too_many_lines)]
+pub fn edit_material_region_to_addon(
+    vpk: &Path,
+    base: Option<&Path>,
+    material: &str,
+    options: &TrippySkinOptions,
+    color: &MaterialColorAdjustments,
+    mask: Option<&[u8]>,
+    out: &Path,
+) -> Result<()> {
+    validate_pattern_palette(&options.palette)?;
+    validate_pattern_scale(options.scale)?;
+    anyhow::ensure!(
+        color.hue.is_finite()
+            && (-180.0..=180.0).contains(&color.hue)
+            && color.saturation.is_finite()
+            && (0.0..=2.0).contains(&color.saturation)
+            && color.brightness.is_finite()
+            && (0.0..=2.0).contains(&color.brightness),
+        "Invalid material color adjustment"
+    );
+    let vpks = open_vpks(vpk, base)?;
+    let entry = compiled_resource_path(material);
+    let bytes = read_entry(&vpks, &entry).context("Reading selected material")?;
+    let parsed = morphic::material::parse(&bytes)?;
+    anyhow::ensure!(
+        parsed.shader_name == "pbr.vfx",
+        "Selected material does not support pattern paint"
+    );
+    let slot = ["g_tColor", "g_tColorA", "g_tBaseColor", "g_tAlbedo"]
+        .into_iter()
+        .find(|slot| parsed.texture(slot).is_some())
+        .context("Material has no color texture")?;
+    let texture = compiled_resource_path(parsed.texture(slot).unwrap());
+    let source = read_entry(&vpks, &texture).context("Reading selected material's texture")?;
+    let mut image = morphic::decode(&source)?;
+    if options.intensity > 0.0 && (image.width <= 8 || image.height <= 8) {
+        let color = match &image.data {
+            ImageData::Rgba8(p) if p.len() >= 4 => [p[0], p[1], p[2], p[3]],
+            _ => [255; 4],
+        };
+        image = Image {
+            width: 256,
+            height: 256,
+            data: ImageData::Rgba8(color.repeat(256 * 256)),
+        };
+    }
+    let original = mask.map(|_| image.clone());
+    // An area's paint averages to the picked color over the area, not the whole texture.
+    let weights = mask
+        .map(|mask| mask_weights(mask, image.width, image.height))
+        .transpose()?;
+    paint_material_image(
+        &mut image,
+        options,
+        color,
+        weights.as_ref().map(|w| w.as_raw().as_slice()),
+    )?;
+    if let (Some(mask), Some(original)) = (mask, &original) {
+        blend_material_region(original, &mut image, mask)?;
+    }
+    let painted = encode_part_texture(&source, &image)?;
+    let hash = entry.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    let isolated = format!("materials/grimoire/skin_parts/{hash:016x}/color.vtex");
+    let value = morphic::decode_kv3_resource(&bytes)?;
+    let slots = value
+        .get("m_textureParams")
+        .and_then(Value::as_array)
+        .context("Material texture params")?;
+    let index = slots
+        .iter()
+        .position(|param| param.get("m_name").and_then(Value::as_str) == Some(slot))
+        .context("Color texture slot")?;
+    let redirect = vec![
+        Seg::Key("m_textureParams".into()),
+        Seg::Index(index),
+        Seg::Key("m_pValue".into()),
+    ];
+    let changed =
+        morphic::patch_kv3_resource_strings_adding(&bytes, &[(redirect, isolated.clone())])?;
+    let mut changed = if options.intensity > 0.0 && mask.is_none() {
+        patch_trippy_material_params(&changed, &value, options, false)?
+    } else {
+        changed
+    };
+    if color.repaint.is_some() && mask.is_none() {
+        let edits = [
+            crate::vmat_style::VmatEdit::Vector {
+                name: "g_vColorTint1".into(),
+                value: [1.0, 1.0, 1.0, 0.0],
+            },
+            crate::vmat_style::VmatEdit::Int {
+                name: "g_nTextureColorTintMode1".into(),
+                value: 0,
+            },
+        ];
+        let (patched, stats) = crate::vmat_style::patch_vmat_params(&changed, &edits)?;
+        anyhow::ensure!(
+            stats.failed.is_empty(),
+            "Paint tint parameters could not be set: {:?}",
+            stats.failed
+        );
+        changed = patched;
+    }
+    let resource = morphic::resource::Resource::parse(&changed)?;
+    let rerl_index = resource
+        .blocks()
+        .iter()
+        .position(|block| block.kind == *b"RERL")
+        .context("Selected material has no resource reference list")?;
+    let mut refs = morphic::resource::read_rerl(
+        resource
+            .get_block_by_index(rerl_index)
+            .context("Material reference list")?,
+    )?;
+    if !refs.iter().any(|(_, name)| name == &isolated) {
+        refs.push((morphic::resource::resource_id(&isolated), isolated.clone()));
+    }
+    refs.sort_by(|a, b| a.1.cmp(&b.1));
+    let changed = resource.rebuild_with_block(rerl_index, &morphic::resource::write_rerl(&refs))?;
+    crate::pack(
+        &[
+            (&entry, changed.as_slice()),
+            (&compiled_resource_path(&isolated), painted.as_slice()),
+        ],
+        out,
+    )?;
+    Ok(())
+}
+
+/// Encode an edited color texture in `source`'s own format, flags and mip layout.
+///
+/// Hero color maps keep a mask in alpha, often 0, and an inline PNG decodes to
+/// black RGB wherever A=0 (the game also rejects PNG albedo on models), so only
+/// an inline source stays inline. A tiny source painted at a larger size gets
+/// the full mip chain for its new size.
+pub(crate) fn encode_part_texture(source: &[u8], image: &Image) -> Result<Vec<u8>> {
+    let info = morphic::inspect(source)?;
+    anyhow::ensure!(
+        !info.ycocg,
+        "Selected color texture is YCoCg DXT5, which cannot be re-encoded"
+    );
+    let inline = matches!(
+        info.format,
+        TextureFormat::PngRgba8888 | TextureFormat::PngDxt5 | TextureFormat::JpegDxt5
+    );
+    let same_size = (image.width, image.height) == (u32::from(info.width), u32::from(info.height));
+    Ok(if inline {
+        morphic::encode_vtex_png_rgba8888(image, info.flags)?
+    } else if same_size {
+        morphic::replace_mip_chain(source, image)?
+    } else {
+        morphic::resize_mip_chain(source, image)?
+    })
+}
+
 /// Build a procedural trippy hero skin addon. Textures are discovered from
 /// hero-namespaced VMATs under `models/heroes*`; weapon materials are included
 /// when `options.include_weapons` is true.
@@ -345,6 +785,7 @@ pub fn trippy_skin_to_addon(
     options: &TrippySkinOptions,
     out: impl AsRef<Path>,
 ) -> Result<TrippySkinReport> {
+    validate_pattern_scale(options.scale)?;
     let vpk = vpk.as_ref();
     let live_materials = match crate::model::live_hero_materials(vpk, base, codename) {
         Ok(materials) => Some(materials),
@@ -432,11 +873,7 @@ pub fn trippy_skin_to_addon(
             }
         };
         let weapon = is_weapon_path(material);
-        let edits = trippy_material_edits(&value, options, weapon);
-        if edits.is_empty() {
-            continue;
-        }
-        match morphic::patch_kv3_resource_doubles(&bytes, &edits) {
+        match patch_trippy_material_params(&bytes, &value, options, weapon) {
             Ok(new_bytes) => {
                 packed.insert(material.to_string(), new_bytes);
                 report.materials_scrolled += 1;
@@ -638,22 +1075,20 @@ pub fn trippy_ability_vfx_to_addon(
         if options.animation_intensity > 0.0 {
             match morphic::decode_kv3_resource(&working) {
                 Ok(value) => {
-                    let edits = trippy_material_edits(
+                    match patch_trippy_material_params(
+                        &working,
                         &value,
                         &skin_options_from_ability(options),
                         is_weapon_path(entry),
-                    );
-                    if !edits.is_empty() {
-                        match morphic::patch_kv3_resource_doubles(&working, &edits) {
-                            Ok(new_bytes) => {
-                                working = new_bytes;
-                                changed = true;
-                                report.materials_scrolled += 1;
-                            }
-                            Err(e) => {
-                                report.materials_unpatchable += 1;
-                                eprintln!("  note: material scroll skipped for {entry}: {e:#}");
-                            }
+                    ) {
+                        Ok(new_bytes) => {
+                            working = new_bytes;
+                            changed = true;
+                            report.materials_scrolled += 1;
+                        }
+                        Err(e) => {
+                            report.materials_unpatchable += 1;
+                            eprintln!("  note: material scroll skipped for {entry}: {e:#}");
                         }
                     }
                 }
@@ -865,7 +1300,14 @@ fn repaint_texture(
     } else {
         options.style
     };
-    paint_image(&mut image, style, options.phase, options.intensity)?;
+    paint_image_with_palette(
+        &mut image,
+        style,
+        options.phase,
+        options.intensity,
+        &[],
+        options.scale,
+    )?;
     morphic::replace_mip_chain(bytes, &image).context("re-encoding trippy texture")
 }
 
@@ -881,9 +1323,11 @@ pub(crate) fn repaint_ability_texture(
 fn skin_options_from_ability(options: &TrippyAbilityOptions) -> TrippySkinOptions {
     TrippySkinOptions {
         style: options.style,
+        palette: Vec::new(),
         intensity: options.intensity,
         phase: options.phase,
         scroll: options.animation_intensity,
+        scale: 1.0,
         include_body: true,
         include_weapons: true,
     }
@@ -934,6 +1378,7 @@ fn trippy_style_gradient(style: TrippyStyle) -> Option<PrismGradient> {
         TrippyStyle::Vaporwave => {
             gradient_stops(&[(0.0, 280.0, 1.0), (0.5, 325.0, 0.95), (1.0, 185.0, 0.95)])
         }
+        TrippyStyle::Moo => gradient_stops(&[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)]),
         TrippyStyle::Confetti | TrippyStyle::Gradient => None,
     }
 }
@@ -1082,12 +1527,19 @@ fn paint_image_keep_value(
 }
 
 #[allow(
-    clippy::many_single_char_names,
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names
 )]
-fn paint_image(image: &mut Image, style: TrippyStyle, phase: f32, intensity: f32) -> Result<()> {
+fn paint_image_with_palette(
+    image: &mut Image,
+    style: TrippyStyle,
+    phase: f32,
+    intensity: f32,
+    palette: &[[u8; 3]],
+    scale: f32,
+) -> Result<()> {
     let (w, h) = (image.width, image.height);
     let ImageData::Rgba8(px) = &mut image.data else {
         anyhow::bail!("trippy skin supports LDR (8-bit) textures only");
@@ -1097,7 +1549,15 @@ fn paint_image(image: &mut Image, style: TrippyStyle, phase: f32, intensity: f32
         let v = y as f32 / h.max(1) as f32;
         for x in 0..w {
             let u = x as f32 / w.max(1) as f32;
-            let generated = trippy_pixel(style, u, v, phase);
+            let generated = pattern_pixel(
+                style,
+                u,
+                v,
+                phase,
+                palette,
+                scale,
+                1.0 / w.min(h).max(1) as f32,
+            );
             let i = ((y * w + x) * 4) as usize;
             for k in 0..3 {
                 let original = f32::from(px[i + k]);
@@ -1108,6 +1568,62 @@ fn paint_image(image: &mut Image, style: TrippyStyle, phase: f32, intensity: f32
         }
     }
     Ok(())
+}
+
+fn validate_pattern_palette(palette: &[[u8; 3]]) -> Result<()> {
+    anyhow::ensure!(
+        palette.is_empty() || (2..=4).contains(&palette.len()),
+        "Choose two to four pattern colors"
+    );
+    Ok(())
+}
+
+fn validate_pattern_scale(scale: f32) -> Result<()> {
+    anyhow::ensure!(
+        scale.is_finite() && (0.25..=8.0).contains(&scale),
+        "Pattern scale must be between 0.25 and 8"
+    );
+    Ok(())
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn pattern_pixel(
+    style: TrippyStyle,
+    u: f32,
+    v: f32,
+    phase: f32,
+    palette: &[[u8; 3]],
+    scale: f32,
+    texel: f32,
+) -> [u8; 3] {
+    if style == TrippyStyle::Moo {
+        return moo_sample(u, v, phase, palette, scale, texel);
+    }
+    let rgb = trippy_pixel(style, u, v, phase);
+    if palette.is_empty() {
+        return rgb;
+    }
+    let (hue, saturation, value) = rgb_to_hsv(rgb);
+    let t = if style == TrippyStyle::Gradient {
+        (u * 2.0 + v + phase).rem_euclid(1.0)
+    } else if saturation > 0.1 {
+        (hue / 360.0) as f32
+    } else {
+        value as f32
+    };
+    let position = t.clamp(0.0, 1.0) * (palette.len() - 1) as f32;
+    let left = (position.floor() as usize).min(palette.len() - 1);
+    let right = (left + 1).min(palette.len() - 1);
+    let blend = position - left as f32;
+    std::array::from_fn(|channel| {
+        (f32::from(palette[left][channel]) * (1.0 - blend)
+            + f32::from(palette[right][channel]) * blend)
+            .round() as u8
+    })
 }
 
 fn trippy_pixel(style: TrippyStyle, u: f32, v: f32, phase: f32) -> [u8; 3] {
@@ -1126,6 +1642,7 @@ fn trippy_pixel(style: TrippyStyle, u: f32, v: f32, phase: f32) -> [u8; 3] {
         TrippyStyle::Halftone => halftone(u, v, phase),
         TrippyStyle::Lava => lava(u, v, phase),
         TrippyStyle::Vaporwave => vaporwave(u, v, phase),
+        TrippyStyle::Moo => moo(u, v, phase, &[]),
     }
 }
 
@@ -1400,6 +1917,51 @@ fn camo(u: f32, v: f32, phase: f32) -> [u8; 3] {
     pack_rgb([c[0] + speck, c[1] + speck, c[2] + speck])
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn moo(u: f32, v: f32, phase: f32, palette: &[[u8; 3]]) -> [u8; 3] {
+    moo_sample(u, v, phase, palette, 1.0, 0.0)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn moo_sample(u: f32, v: f32, phase: f32, palette: &[[u8; 3]], scale: f32, texel: f32) -> [u8; 3] {
+    const DEFAULT: [[u8; 3]; 2] = [[28, 28, 31], [238, 238, 232]];
+    let colors = if palette.is_empty() {
+        &DEFAULT[..]
+    } else {
+        palette
+    };
+    // Whole cell counts keep every density seamless, including fractional UI values.
+    let cells = (9.0 * scale).round().clamp(2.0, 72.0);
+    let u = (u + phase).rem_euclid(1.0);
+    let v = (v - phase).rem_euclid(1.0);
+    let warp_u = u + 0.75 / cells * (fbm(u + 1.7, v + 3.1, cells as i64, 3) - 0.5);
+    let warp_v = v + 0.75 / cells * (fbm(u + 5.3, v + 7.9, cells as i64, 3) - 0.5);
+    let (nearest, _, id) = voronoi(warp_u, warp_v, cells as i64);
+    let radius = 0.37 + 0.12 * (vnoise(warp_u + 2.7, warp_v + 4.1, cells as i64 * 3) - 0.5);
+    // A continuous boundary joins nearby lobes without exposing straight cell edges.
+    let inside = radius - nearest;
+    // One output texel of antialiasing keeps native bakes sharp at any resolution.
+    let width = (texel * cells).max(0.000_001);
+    let edge = (inside / width + 0.5).clamp(0.0, 1.0);
+    let coverage = edge * edge * (3.0 - 2.0 * edge);
+    // The final stop is the hide; preceding stops color individual patches.
+    let patch = colors[(id * (colors.len() - 1) as f32) as usize];
+    let hide = colors[colors.len() - 1];
+    std::array::from_fn(|channel| {
+        (f32::from(hide[channel])
+            + (f32::from(patch[channel]) - f32::from(hide[channel])) * coverage)
+            .round() as u8
+    })
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::many_single_char_names)]
 fn carbon(u: f32, v: f32, phase: f32) -> [u8; 3] {
     let cells = 22.0;
@@ -1534,6 +2096,79 @@ fn vaporwave(u: f32, v: f32, phase: f32) -> [u8; 3] {
     pack_rgb(rgb)
 }
 
+/// Apply [`trippy_material_edits`] to a material. A param stored as a tagless
+/// 0.0/1.0 (most hero materials keep `g_flSelfIllumScale1 = 1` that way) has no
+/// bytes to patch in place, so the material is then re-encoded with the edits
+/// applied to its tree, the same promotion the material recolor uses.
+fn patch_trippy_material_params(
+    bytes: &[u8],
+    value: &Value,
+    options: &TrippySkinOptions,
+    weapon: bool,
+) -> Result<Vec<u8>> {
+    let edits = trippy_material_edits(value, options, weapon);
+    let changed = if edits.is_empty() {
+        bytes.to_vec()
+    } else {
+        patch_material_doubles(bytes, &edits)?
+    };
+    let mut speeds = vec![
+        (
+            "g_vAlbedoScrollSpeed1",
+            [0.08 * options.scroll, 0.05 * options.scroll, 0.0, 0.0],
+        ),
+        (
+            "g_vSelfIllumScrollSpeed1",
+            [0.08 * options.scroll, 0.05 * options.scroll, 0.0, 0.0],
+        ),
+    ];
+    if options.style == TrippyStyle::Holo {
+        speeds.push((
+            "g_vNormalAndRoughnessScrollSpeed1",
+            [0.12 * options.scroll, 0.07 * options.scroll, 0.0, 0.0],
+        ));
+    }
+    let missing: Vec<_> = speeds
+        .into_iter()
+        .filter(|(name, _)| vector_param_index(value, name).is_none())
+        .map(|(name, value)| crate::vmat_style::VmatEdit::Vector {
+            name: name.into(),
+            value,
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(changed);
+    }
+    let (patched, stats) = crate::vmat_style::patch_vmat_params(&changed, &missing)?;
+    anyhow::ensure!(
+        stats.failed.is_empty(),
+        "Material scroll parameters could not be inserted: {:?}",
+        stats.failed
+    );
+    Ok(patched)
+}
+
+fn patch_material_doubles(bytes: &[u8], edits: &[(Vec<Seg>, f64)]) -> Result<Vec<u8>> {
+    if let Ok(patched) = morphic::patch_kv3_resource_doubles(bytes, edits) {
+        return Ok(patched);
+    }
+    let mut tree = morphic::decode_kv3_resource(bytes)?;
+    for (path, new) in edits {
+        let slot = path
+            .iter()
+            .try_fold(&mut tree, |node, seg| match seg {
+                Seg::Key(key) => node.get_mut(key),
+                Seg::Index(i) => match node {
+                    Value::Array(items) => items.get_mut(*i),
+                    _ => None,
+                },
+            })
+            .context("material param path")?;
+        *slot = Value::Double(*new);
+    }
+    morphic::encode_kv3_resource_like(bytes, &tree).context("re-encoding material params")
+}
+
 fn vector_param_index(v: &Value, name: &str) -> Option<usize> {
     v.get("m_vectorParams")?
         .as_array()?
@@ -1638,6 +2273,581 @@ mod tests {
     use super::*;
 
     #[test]
+    fn material_hsv_adjustment_preserves_alpha_and_neutrals() {
+        let mut pixels = vec![255, 0, 0, 19, 0, 255, 0, 128, 80, 80, 80, 0];
+        let original = pixels.clone();
+        adjust_material_pixels(&mut pixels, &MaterialColorAdjustments::default());
+        assert_eq!(pixels, original);
+        adjust_material_pixels(
+            &mut pixels,
+            &MaterialColorAdjustments {
+                hue: 120.0,
+                saturation: 1.0,
+                brightness: 0.5,
+                repaint: None,
+            },
+        );
+        assert_eq!(pixels, vec![0, 128, 0, 19, 0, 0, 128, 128, 40, 40, 40, 0]);
+        let mut gray = vec![40, 80, 160, 255];
+        adjust_material_pixels(
+            &mut gray,
+            &MaterialColorAdjustments {
+                hue: -180.0,
+                saturation: 0.0,
+                brightness: 1.5,
+                repaint: None,
+            },
+        );
+        assert_eq!(gray, vec![240, 240, 240, 255]);
+    }
+
+    #[test]
+    fn repaint_lifts_dark_pixels_keeps_detail_and_alpha() {
+        let mut pixels = vec![0, 0, 0, 0, 128, 128, 128, 71, 255, 255, 255, 255];
+        // Mean luminance is about 0.5: the middle texel gets the picked color exactly.
+        repaint_material_pixels(&mut pixels, [200, 100, 50], None);
+        assert_eq!(
+            pixels,
+            vec![150, 75, 37, 0, 200, 100, 50, 71, 250, 125, 62, 255]
+        );
+        repaint_material_pixels(&mut pixels, [0, 0, 0], None);
+        assert_eq!(pixels, vec![0, 0, 0, 0, 0, 0, 0, 71, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn repaint_averages_to_the_picked_color_over_a_dark_area() {
+        // A dark texture with one darker texel outside the area.
+        let mut pixels = vec![30, 30, 30, 255, 30, 30, 30, 255, 0, 0, 0, 255];
+        repaint_material_pixels(&mut pixels, [239, 68, 68], Some(&[255, 255, 0]));
+        assert_eq!(&pixels[..8], &[239, 68, 68, 255, 239, 68, 68, 255]);
+    }
+
+    #[test]
+    fn repaint_goes_under_the_pattern_so_pattern_colors_survive() {
+        let mut image = Image {
+            width: 4,
+            height: 4,
+            data: ImageData::Rgba8([0, 0, 0, 77].repeat(16)),
+        };
+        let options = TrippySkinOptions {
+            style: TrippyStyle::Gradient,
+            palette: vec![[0, 0, 255], [0, 0, 255]],
+            intensity: 0.5,
+            ..TrippySkinOptions::default()
+        };
+        let color = MaterialColorAdjustments {
+            repaint: Some([255, 255, 255]),
+            ..MaterialColorAdjustments::default()
+        };
+        paint_material_image(&mut image, &options, &color, None).unwrap();
+        let ImageData::Rgba8(pixels) = &image.data else {
+            unreachable!()
+        };
+        // Painting after the pattern would flatten it to gray (equal channels).
+        // Painting first leaves a blue pattern over the white-painted base.
+        for pixel in pixels.as_chunks::<4>().0 {
+            assert_eq!(pixel[0], pixel[1]);
+            assert!(pixel[0] > 60, "painted base shows through: {pixel:?}");
+            assert!(pixel[2] > pixel[0] + 100, "pattern stays blue: {pixel:?}");
+            assert_eq!(pixel[3], 77);
+        }
+    }
+
+    #[test]
+    fn selected_material_paint_isolates_shared_texture_and_preserves_other_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source_dir.vpk");
+        let out = dir.path().join("paint_dir.vpk");
+        let donor = include_bytes!("../../morphic/fixtures/material/vindicta_headv2.vmat_c");
+        let texture_bytes =
+            include_bytes!("../../morphic/fixtures/png_rgba8888/dynamic_images_sentinel.vtex_c");
+        let original = morphic::material::parse(donor).unwrap();
+        let color = original.texture("g_tColor").unwrap();
+        crate::pack(
+            &[
+                ("models/test/a.vmat_c", donor.as_slice()),
+                ("models/test/b.vmat_c", donor.as_slice()),
+                (&compiled_resource_path(color), texture_bytes.as_slice()),
+            ],
+            &source,
+        )
+        .unwrap();
+        let before = std::fs::read(&source).unwrap();
+        trippy_material_to_addon(
+            &source,
+            None,
+            "models/test/a.vmat",
+            &TrippySkinOptions::default(),
+            &out,
+        )
+        .unwrap();
+        let vpks = open_vpks(&out, None).unwrap();
+        let bytes = read_entry(&vpks, "models/test/a.vmat_c").unwrap();
+        let painted = morphic::material::parse(&bytes).unwrap();
+        let isolated = painted.texture("g_tColor").unwrap();
+        assert_ne!(isolated, color);
+        assert!(read_entry(&vpks, &compiled_resource_path(isolated)).is_some());
+        assert!(read_entry(&vpks, "models/test/b.vmat_c").is_none());
+        assert!(read_entry(&vpks, &compiled_resource_path(color)).is_none());
+        for (slot, path) in &original.texture_params {
+            if slot != "g_tColor" {
+                assert_eq!(painted.texture(slot), Some(path.as_str()));
+            }
+        }
+        let resource = morphic::resource::Resource::parse(&bytes).unwrap();
+        let refs = morphic::resource::read_rerl(resource.find_block(*b"RERL").unwrap()).unwrap();
+        assert!(refs.iter().any(|(_, path)| path == isolated));
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn repaint_export_neutralizes_material_tint_and_keeps_color_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source_dir.vpk");
+        let out = dir.path().join("paint_dir.vpk");
+        let donor = include_bytes!("../../morphic/fixtures/material/vindicta_headv2.vmat_c");
+        let tint = [
+            crate::vmat_style::VmatEdit::Vector {
+                name: "g_vColorTint1".into(),
+                value: [0.2, 0.4, 0.8, 0.0],
+            },
+            crate::vmat_style::VmatEdit::Int {
+                name: "g_nTextureColorTintMode1".into(),
+                value: 1,
+            },
+            crate::vmat_style::VmatEdit::Vector {
+                name: "g_vAlbedoScrollSpeed1".into(),
+                value: [0.7, 0.4, 0.0, 0.0],
+            },
+            crate::vmat_style::VmatEdit::Float {
+                name: "g_flSelfIllumScale1".into(),
+                value: 3.25,
+            },
+        ];
+        let (donor, stats) = crate::vmat_style::patch_vmat_params(donor, &tint).unwrap();
+        assert_eq!(stats.failed, Vec::<String>::new());
+        let original = morphic::material::parse(&donor).unwrap();
+        let texture = zero_alpha_bc7();
+        crate::pack(
+            &[
+                ("models/test/a.vmat_c", donor.as_slice()),
+                (
+                    &compiled_resource_path(original.texture("g_tColor").unwrap()),
+                    texture.as_slice(),
+                ),
+            ],
+            &source,
+        )
+        .unwrap();
+        edit_material_to_addon(
+            &source,
+            None,
+            "models/test/a.vmat",
+            &TrippySkinOptions {
+                intensity: 0.0,
+                scroll: 0.0,
+                ..TrippySkinOptions::default()
+            },
+            &MaterialColorAdjustments {
+                repaint: Some([255, 255, 255]),
+                ..MaterialColorAdjustments::default()
+            },
+            &out,
+        )
+        .unwrap();
+        let vpks = open_vpks(&out, None).unwrap();
+        let material =
+            morphic::material::parse(&read_entry(&vpks, "models/test/a.vmat_c").unwrap()).unwrap();
+        for (actual, expected) in material.vector_params["g_vColorTint1"]
+            .iter()
+            .zip([1.0, 1.0, 1.0, 0.0])
+        {
+            assert!((actual - expected).abs() < f32::EPSILON);
+        }
+        assert_eq!(material.int_params["g_nTextureColorTintMode1"], 0);
+        let scroll = material.vector_params["g_vAlbedoScrollSpeed1"];
+        assert!((scroll[0] - 0.7).abs() < 0.0001 && (scroll[1] - 0.4).abs() < 0.0001);
+        assert!((material.float_params["g_flSelfIllumScale1"] - 3.25).abs() < 0.0001);
+        let texture = read_entry(
+            &vpks,
+            &compiled_resource_path(material.texture("g_tColor").unwrap()),
+        )
+        .unwrap();
+        let image = morphic::decode(&texture).unwrap();
+        let ImageData::Rgba8(pixels) = image.data else {
+            panic!("expected RGBA8");
+        };
+        // Alpha survives, and the part averages to the picked white.
+        let texels = pixels.as_chunks::<4>().0;
+        let worst = texels.iter().map(|pixel| pixel[3]).max().unwrap();
+        // BC7 spends a bit or two of alpha on the busier painted RGB.
+        assert!(worst <= 2, "alpha {worst}");
+        let mean = texels.iter().map(|pixel| f64::from(pixel[0])).sum::<f64>()
+            / f64::from(u32::try_from(texels.len()).unwrap());
+        assert!(mean >= 220.0, "mean {mean}");
+
+        // HSV-only edits must leave the source animation and lighting intact too.
+        let adjust_out = dir.path().join("adjust_dir.vpk");
+        edit_material_to_addon(
+            &source,
+            None,
+            "models/test/a.vmat",
+            &TrippySkinOptions {
+                style: TrippyStyle::Holo,
+                intensity: 0.0,
+                scroll: 0.0,
+                ..TrippySkinOptions::default()
+            },
+            &MaterialColorAdjustments {
+                hue: 30.0,
+                ..MaterialColorAdjustments::default()
+            },
+            &adjust_out,
+        )
+        .unwrap();
+        let adjust_vpks = open_vpks(&adjust_out, None).unwrap();
+        let adjusted =
+            morphic::material::parse(&read_entry(&adjust_vpks, "models/test/a.vmat_c").unwrap())
+                .unwrap();
+        assert!((adjusted.vector_params["g_vAlbedoScrollSpeed1"][0] - 0.7).abs() < 0.0001);
+        assert!((adjusted.float_params["g_flSelfIllumScale1"] - 3.25).abs() < 0.0001);
+
+        // A selected pattern still sets its own animation and material parameters.
+        let pattern_out = dir.path().join("pattern_dir.vpk");
+        edit_material_to_addon(
+            &source,
+            None,
+            "models/test/a.vmat",
+            &TrippySkinOptions {
+                style: TrippyStyle::Holo,
+                intensity: 1.0,
+                scroll: 0.5,
+                ..TrippySkinOptions::default()
+            },
+            &MaterialColorAdjustments::default(),
+            &pattern_out,
+        )
+        .unwrap();
+        let pattern_vpks = open_vpks(&pattern_out, None).unwrap();
+        let pattern =
+            morphic::material::parse(&read_entry(&pattern_vpks, "models/test/a.vmat_c").unwrap())
+                .unwrap();
+        assert!((pattern.vector_params["g_vAlbedoScrollSpeed1"][0] - 0.04).abs() < 0.0001);
+        assert!((pattern.float_params["g_flSelfIllumScale1"] - 5.5).abs() < 0.0001);
+    }
+
+    #[test]
+    fn masked_repaint_changes_only_the_region_and_keeps_material_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source_dir.vpk");
+        let out = dir.path().join("region_dir.vpk");
+        let donor = include_bytes!("../../morphic/fixtures/material/vindicta_headv2.vmat_c");
+        let tint = [
+            crate::vmat_style::VmatEdit::Vector {
+                name: "g_vColorTint1".into(),
+                value: [0.2, 0.4, 0.8, 0.0],
+            },
+            crate::vmat_style::VmatEdit::Int {
+                name: "g_nTextureColorTintMode1".into(),
+                value: 1,
+            },
+        ];
+        let (donor, stats) = crate::vmat_style::patch_vmat_params(donor, &tint).unwrap();
+        assert_eq!(stats.failed, Vec::<String>::new());
+        let original = morphic::material::parse(&donor).unwrap();
+        crate::pack(
+            &[
+                ("models/test/a.vmat_c", donor.as_slice()),
+                (
+                    &compiled_resource_path(original.texture("g_tColor").unwrap()),
+                    zero_alpha_bc7().as_slice(),
+                ),
+            ],
+            &source,
+        )
+        .unwrap();
+        // A 16x16 mask covering the left half, so the blend also has to resize it.
+        let mask =
+            image::GrayImage::from_fn(16, 16, |x, _| image::Luma([if x < 8 { 255 } else { 0 }]));
+        let mut png = Vec::new();
+        mask.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        edit_material_region_to_addon(
+            &source,
+            None,
+            "models/test/a.vmat",
+            &TrippySkinOptions {
+                intensity: 0.0,
+                scroll: 0.0,
+                ..TrippySkinOptions::default()
+            },
+            &MaterialColorAdjustments {
+                repaint: Some([255, 0, 0]),
+                ..MaterialColorAdjustments::default()
+            },
+            Some(&png),
+            &out,
+        )
+        .unwrap();
+        let vpks = open_vpks(&out, None).unwrap();
+        let material =
+            morphic::material::parse(&read_entry(&vpks, "models/test/a.vmat_c").unwrap()).unwrap();
+        for (actual, expected) in material.vector_params["g_vColorTint1"]
+            .iter()
+            .zip([0.2, 0.4, 0.8, 0.0])
+        {
+            assert!((actual - expected).abs() < 0.0001);
+        }
+        assert_eq!(material.int_params["g_nTextureColorTintMode1"], 1);
+        let texture = read_entry(
+            &vpks,
+            &compiled_resource_path(material.texture("g_tColor").unwrap()),
+        )
+        .unwrap();
+        let image = morphic::decode(&texture).unwrap();
+        let ImageData::Rgba8(pixels) = image.data else {
+            panic!("expected RGBA8");
+        };
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let x = index % 64;
+            assert!(pixel[3] <= 2, "alpha keeps the source mask: {pixel:?}");
+            if x < 28 {
+                assert!(
+                    pixel[0] >= 160 && pixel[2] <= 24,
+                    "painted at {x}: {pixel:?}"
+                );
+            } else if x >= 36 {
+                assert!(pixel[2].abs_diff(160) <= 16, "untouched at {x}: {pixel:?}");
+            }
+        }
+    }
+
+    /// A 64x64 BC7 color map whose alpha is 0 everywhere, like a hero color
+    /// map that keeps a mask in alpha.
+    fn zero_alpha_bc7() -> Vec<u8> {
+        let template =
+            include_bytes!("../../morphic/fixtures/bc7/gradient_dev_02_color_psd_73660177.vtex_c");
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u8 {
+            for x in 0..64u8 {
+                pixels.extend_from_slice(&[x * 4, y * 4, 160, 0]);
+            }
+        }
+        let image = Image {
+            width: 64,
+            height: 64,
+            data: ImageData::Rgba8(pixels),
+        };
+        morphic::replace_mip_chain(template, &image).unwrap()
+    }
+
+    /// Run a skin part edit on `texture` as `g_tColor` and return the isolated copy.
+    fn edit_part_texture(
+        texture: &[u8],
+        options: &TrippySkinOptions,
+        color: &MaterialColorAdjustments,
+    ) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source_dir.vpk");
+        let out = dir.path().join("paint_dir.vpk");
+        let donor = include_bytes!("../../morphic/fixtures/material/vindicta_headv2.vmat_c");
+        let original = morphic::material::parse(donor).unwrap();
+        crate::pack(
+            &[
+                ("models/test/a.vmat_c", donor.as_slice()),
+                (
+                    &compiled_resource_path(original.texture("g_tColor").unwrap()),
+                    texture,
+                ),
+            ],
+            &source,
+        )
+        .unwrap();
+        edit_material_to_addon(&source, None, "models/test/a.vmat", options, color, &out).unwrap();
+        let vpks = open_vpks(&out, None).unwrap();
+        let material = read_entry(&vpks, "models/test/a.vmat_c").unwrap();
+        let painted = morphic::material::parse(&material).unwrap();
+        read_entry(
+            &vpks,
+            &compiled_resource_path(painted.texture("g_tColor").unwrap()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn custom_palette_matches_preview_and_never_invents_green() {
+        let palette = [[255, 0, 0], [0, 0, 255]];
+        for name in TRIPPY_STYLE_NAMES {
+            let style = TrippyStyle::from_name(name).unwrap();
+            let mut image = Image {
+                width: 16,
+                height: 16,
+                data: ImageData::Rgba8(vec![255; 16 * 16 * 4]),
+            };
+            paint_image_with_palette(&mut image, style, 0.25, 1.0, &palette, 1.0).unwrap();
+            let png =
+                trippy_preview_sprite_with_palette(style, 0.25, 0.0, 1.0, 1, 16, &palette).unwrap();
+            let preview = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(rgba8(&image), preview.as_raw(), "{name}");
+            assert!(rgba8(&image)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[1] == 0));
+        }
+        let edited = edit_part_texture(
+            &zero_alpha_bc7(),
+            &TrippySkinOptions {
+                style: TrippyStyle::Gradient,
+                palette: palette.to_vec(),
+                scroll: 0.0,
+                ..TrippySkinOptions::default()
+            },
+            &MaterialColorAdjustments::default(),
+        );
+        let decoded = morphic::decode(&edited).unwrap();
+        assert!(rgba8(&decoded)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            // BC7 quantizes channels. The uncompressed assertion above is exact.
+            .all(|pixel| pixel[1] <= 5));
+    }
+
+    #[test]
+    fn pattern_scroll_inserts_missing_material_speed_parameters() {
+        let donor = include_bytes!("../../morphic/fixtures/material/vindicta_headv2.vmat_c");
+        let mut value = morphic::decode_kv3_resource(donor).unwrap();
+        let Value::Array(params) = value.get_mut("m_vectorParams").unwrap() else {
+            panic!()
+        };
+        params.retain(|param| {
+            !param
+                .get("m_name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.contains("ScrollSpeed"))
+        });
+        let source = morphic::encode_kv3_resource_like(donor, &value).unwrap();
+        let options = TrippySkinOptions {
+            scroll: 0.5,
+            ..TrippySkinOptions::default()
+        };
+        let patched = patch_trippy_material_params(&source, &value, &options, false).unwrap();
+        let result = morphic::material::parse(&patched).unwrap();
+        assert_eq!(
+            result.vector_params.get("g_vAlbedoScrollSpeed1"),
+            Some(&[0.04, 0.025, 0.0, 0.0])
+        );
+    }
+
+    fn rgba8(image: &Image) -> &[u8] {
+        let ImageData::Rgba8(pixels) = &image.data else {
+            panic!("expected RGBA8");
+        };
+        pixels
+    }
+
+    #[test]
+    fn noop_part_edit_keeps_source_format_and_pixels() {
+        let source = zero_alpha_bc7();
+        let options = TrippySkinOptions {
+            intensity: 0.0,
+            ..TrippySkinOptions::default()
+        };
+        let edited = edit_part_texture(&source, &options, &MaterialColorAdjustments::default());
+
+        let (before, after) = (
+            morphic::inspect(&source).unwrap(),
+            morphic::inspect(&edited).unwrap(),
+        );
+        assert_eq!(after.format, TextureFormat::Bc7);
+        assert_eq!(
+            (after.width, after.height, after.mip_count, after.flags),
+            (before.width, before.height, before.mip_count, before.flags)
+        );
+        let expected = morphic::decode(&source).unwrap();
+        let decoded = morphic::decode(&edited).unwrap();
+        let (expected, decoded) = (rgba8(&expected), rgba8(&decoded));
+        let worst = expected
+            .iter()
+            .zip(decoded)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(worst <= 8, "no-op edit drifted by {worst}");
+        assert!(decoded.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+        assert!(
+            decoded.as_chunks::<4>().0.iter().all(|p| p[2] >= 150),
+            "zero-alpha pixels lost their color"
+        );
+    }
+
+    #[test]
+    fn painted_part_keeps_color_under_zero_alpha() {
+        let source = zero_alpha_bc7();
+        let edited = edit_part_texture(
+            &source,
+            &TrippySkinOptions::default(),
+            &MaterialColorAdjustments {
+                hue: 90.0,
+                saturation: 1.0,
+                brightness: 1.0,
+                repaint: None,
+            },
+        );
+
+        let (before, after) = (
+            morphic::inspect(&source).unwrap(),
+            morphic::inspect(&edited).unwrap(),
+        );
+        assert_eq!(
+            (after.format, after.mip_count),
+            (before.format, before.mip_count)
+        );
+        let decoded = morphic::decode(&edited).unwrap();
+        let pixels = rgba8(&decoded).as_chunks::<4>().0;
+        let lit = pixels.iter().filter(|p| p[0].max(p[1]).max(p[2]) > 32);
+        assert!(
+            lit.count() * 10 >= pixels.len() * 9,
+            "painted part decodes dark"
+        );
+        for mip in 1..after.mip_count {
+            morphic::decode_at(
+                &edited,
+                &morphic::DecodeOptions {
+                    mip,
+                    ..morphic::DecodeOptions::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn tiny_solid_part_is_painted_at_256_in_source_format() {
+        let source =
+            include_bytes!("../../morphic/fixtures/dxt1/default_color_tga_99901565.vtex_c");
+        let edited = edit_part_texture(
+            source,
+            &TrippySkinOptions::default(),
+            &MaterialColorAdjustments::default(),
+        );
+
+        let info = morphic::inspect(&edited).unwrap();
+        assert_eq!(info.format, TextureFormat::Dxt1);
+        assert_eq!((info.width, info.height), (256, 256));
+        assert_eq!((info.actual_width, info.actual_height), (256, 256));
+        assert_eq!(info.mip_count, 7);
+        let decoded = morphic::decode(&edited).unwrap();
+        let first = &rgba8(&decoded)[..4];
+        assert!(
+            rgba8(&decoded).chunks(4).any(|p| p != first),
+            "pattern did not land on the expanded texture"
+        );
+    }
+
+    #[test]
     fn keep_value_paint_preserves_silhouette() {
         // Additive ability sprites carry their silhouette in brightness: a
         // black margin must stay black at full paint intensity, and a bright
@@ -1683,7 +2893,7 @@ mod tests {
         }
         // The full-canvas painter, by contrast, lights the black margin up
         // (that is the squared-off failure this guards against).
-        paint_image(&mut image, TrippyStyle::Lava, 0.3, 1.0).unwrap();
+        paint_image_with_palette(&mut image, TrippyStyle::Lava, 0.3, 1.0, &[], 1.0).unwrap();
         let ImageData::Rgba8(out) = &image.data else {
             panic!("rgba8");
         };
@@ -1694,6 +2904,98 @@ mod tests {
                 .any(|p| p[0].max(p[1]).max(p[2]) > 0 && p[..3] != [255, 255, 255]),
             "full-canvas paint should differ (sanity check)"
         );
+    }
+
+    fn param_at<'a>(value: &'a Value, path: &[Seg]) -> Option<&'a Value> {
+        path.iter().try_fold(value, |node, seg| match seg {
+            Seg::Key(key) => node.get(key),
+            Seg::Index(i) => node.as_array()?.get(*i),
+        })
+    }
+
+    #[test]
+    fn holo_promotes_a_tagless_self_illum_scale() {
+        use morphic::kv3::{Node, Val};
+        let source = std::fs::read(format!(
+            "{}/../morphic/fixtures/material/vindicta_headv2.vmat_c",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("read material fixture");
+        // Most shipped hero materials store g_flSelfIllumScale1 = 1 as a tagless
+        // DOUBLE_ONE, which leaves the in-place double patch nothing to overwrite.
+        let data = morphic::kv3_resource_data_block(&source).expect("data block");
+        let mut doc = morphic::kv3::decode_lossless(&data).expect("lossless decode");
+        let Val::Object(root) = &mut doc.root.val else {
+            panic!("material root is an object");
+        };
+        let Val::Typed { items, .. } = &mut root
+            .iter_mut()
+            .find(|(k, _)| k == "m_floatParams")
+            .expect("m_floatParams")
+            .1
+            .val
+        else {
+            panic!("m_floatParams is a typed object array");
+        };
+        let members = items
+            .iter_mut()
+            .find_map(|item| match item {
+                Val::Object(members)
+                    if members.iter().any(|(k, n)| {
+                        k == "m_name"
+                            && matches!(&n.val, Val::String(s) if s == "g_flSelfIllumScale1")
+                    }) =>
+                {
+                    Some(members)
+                }
+                _ => None,
+            })
+            .expect("g_flSelfIllumScale1");
+        members
+            .iter_mut()
+            .find(|(k, _)| k == "m_flValue")
+            .expect("m_flValue")
+            .1 = Node {
+            tag: 18,
+            flag: None,
+            val: Val::Implied,
+        };
+        let new_data = morphic::kv3::encode_v5(&doc).expect("encode v5");
+        let tagless =
+            morphic::replace_resource_data_block(&source, &new_data).expect("rebuild resource");
+
+        let value = morphic::decode_kv3_resource(&tagless).expect("decode");
+        let options = TrippySkinOptions {
+            style: TrippyStyle::Holo,
+            ..TrippySkinOptions::default()
+        };
+        let edits = trippy_material_edits(&value, &options, false);
+        assert!(morphic::patch_kv3_resource_doubles(&tagless, &edits).is_err());
+
+        let patched = patch_material_doubles(&tagless, &edits).expect("patch holo params");
+        let got = morphic::decode_kv3_resource(&patched).expect("decode patched");
+        for (path, want) in &edits {
+            assert_eq!(
+                param_at(&got, path),
+                Some(&Value::Double(*want)),
+                "{path:?}"
+            );
+        }
+        let mut expected = value;
+        for (path, want) in &edits {
+            let slot = path
+                .iter()
+                .try_fold(&mut expected, |node, seg| match seg {
+                    Seg::Key(key) => node.get_mut(key),
+                    Seg::Index(i) => match node {
+                        Value::Array(items) => items.get_mut(*i),
+                        _ => None,
+                    },
+                })
+                .expect("edit path");
+            *slot = Value::Double(*want);
+        }
+        assert_eq!(got, expected, "only the holo params changed");
     }
 
     #[test]
@@ -1711,6 +3013,237 @@ mod tests {
         for name in TRIPPY_STYLE_NAMES {
             let style = TrippyStyle::from_name(name).expect("listed style parses");
             assert_eq!(style.as_str(), *name);
+        }
+    }
+
+    #[test]
+    fn moo_is_repeatable_and_keeps_bold_patches_at_swatch_and_texture_sizes() {
+        for size in [64_u32, 256] {
+            let png = trippy_preview_sprite(TrippyStyle::Moo, 0.0, 0.0, 1.0, 1, size).unwrap();
+            assert_eq!(
+                png,
+                trippy_preview_sprite(TrippyStyle::Moo, 0.0, 0.0, 1.0, 1, size).unwrap()
+            );
+            let image = image::load_from_memory(&png).unwrap().to_rgb8();
+            let total = image.pixels().count();
+            let dark = image.pixels().filter(|pixel| pixel[0] < 70).count();
+            let light = image.pixels().filter(|pixel| pixel[0] > 200).count();
+            assert!(
+                dark > total / 4 && dark < total * 3 / 4,
+                "dark coverage at {size}: {dark}/{total}"
+            );
+            assert!(
+                light > total / 4,
+                "hide coverage at {size}: {light}/{total}"
+            );
+            assert!(
+                dark + light
+                    > if size == 64 {
+                        total * 4 / 5
+                    } else {
+                        total * 19 / 20
+                    },
+                "patches have soft interiors at {size}"
+            );
+            let variation =
+                trippy_preview_sprite(TrippyStyle::Moo, 0.25, 0.0, 1.0, 1, size).unwrap();
+            assert_ne!(png, variation);
+            let transitions: usize = image
+                .rows()
+                .map(|row| {
+                    let values: Vec<bool> = row.map(|pixel| pixel[0] < 100).collect();
+                    values.windows(2).filter(|pair| pair[0] != pair[1]).count()
+                })
+                .sum();
+            assert!(
+                transitions < total / 4,
+                "patches became fine speckle at {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn moo_tiles_across_both_edges_with_default_and_custom_colors() {
+        for phase in [0.0, 0.17, 0.93] {
+            for palette in [
+                Vec::new(),
+                vec![[240, 80, 130], [230, 230, 220]],
+                vec![[170, 30, 60], [40, 40, 100], [220, 200, 160]],
+                vec![[255, 0, 0], [0, 255, 0], [0, 0, 255], [220, 220, 220]],
+            ] {
+                for position in 0..=128_u16 {
+                    let t = f32::from(position) / 128.0;
+                    for (a, b) in [
+                        (moo(0.0, t, phase, &palette), moo(1.0, t, phase, &palette)),
+                        (moo(t, 0.0, phase, &palette), moo(t, 1.0, phase, &palette)),
+                    ] {
+                        assert!(
+                            a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1),
+                            "seam at {t}, phase {phase}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moo_custom_colors_use_every_stop_and_match_the_baked_pixels() {
+        for palette in [
+            vec![[255, 0, 0], [0, 0, 255]],
+            vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+            vec![[255, 0, 0], [0, 255, 0], [0, 0, 255], [220, 220, 220]],
+        ] {
+            let mut image = Image {
+                width: 64,
+                height: 64,
+                data: ImageData::Rgba8(vec![255; 64 * 64 * 4]),
+            };
+            paint_image_with_palette(&mut image, TrippyStyle::Moo, 0.3, 1.0, &palette, 1.0)
+                .unwrap();
+            let png = trippy_preview_sprite_with_palette(
+                TrippyStyle::Moo,
+                0.3,
+                0.0,
+                1.0,
+                1,
+                64,
+                &palette,
+            )
+            .unwrap();
+            let preview = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(rgba8(&image), preview.as_raw());
+            for color in palette {
+                assert!(
+                    preview.pixels().any(|pixel| pixel.0[..3] == color),
+                    "missing palette stop {color:?}"
+                );
+            }
+        }
+        assert_eq!(TrippyStyle::from_name("cow").unwrap(), TrippyStyle::Moo);
+        assert_eq!(
+            TrippyStyle::from_name("cowprint").unwrap(),
+            TrippyStyle::Moo
+        );
+    }
+
+    #[test]
+    fn moo_part_export_keeps_native_layout_and_packed_alpha() {
+        let source = zero_alpha_bc7();
+        let exported = edit_part_texture(
+            &source,
+            &TrippySkinOptions {
+                style: TrippyStyle::Moo,
+                scroll: 0.5,
+                ..TrippySkinOptions::default()
+            },
+            &MaterialColorAdjustments::default(),
+        );
+        let before = morphic::inspect(&source).unwrap();
+        let after = morphic::inspect(&exported).unwrap();
+        assert_eq!(
+            (
+                after.format,
+                after.width,
+                after.height,
+                after.mip_count,
+                after.flags
+            ),
+            (
+                before.format,
+                before.width,
+                before.height,
+                before.mip_count,
+                before.flags
+            )
+        );
+        let image = morphic::decode(&exported).unwrap();
+        let pixels = rgba8(&image).as_chunks::<4>().0;
+        // BC7 quantizes packed alpha along with color, as in the other part-export checks.
+        assert!(pixels.iter().all(|pixel| pixel[3] <= 8));
+        assert!(pixels.iter().filter(|pixel| pixel[0] < 70).count() > pixels.len() / 4);
+        assert!(pixels.iter().filter(|pixel| pixel[0] > 200).count() > pixels.len() / 4);
+    }
+
+    #[test]
+    fn moo_density_matches_preview_bake_and_periodic_edges() {
+        let palette = [[240, 70, 140], [240, 235, 220]];
+        for scale in [0.25, 0.5, 1.0, 1.25, 2.5, 8.0] {
+            let mut image = Image {
+                width: 64,
+                height: 64,
+                data: ImageData::Rgba8(vec![255; 64 * 64 * 4]),
+            };
+            paint_image_with_palette(&mut image, TrippyStyle::Moo, 0.17, 1.0, &palette, scale)
+                .unwrap();
+            let png = trippy_preview_sprite_scaled(
+                TrippyStyle::Moo,
+                0.17,
+                0.0,
+                1.0,
+                1,
+                64,
+                &palette,
+                scale,
+            )
+            .unwrap();
+            assert_eq!(
+                rgba8(&image),
+                image::load_from_memory(&png).unwrap().to_rgba8().as_raw()
+            );
+            for position in 0..=128_u16 {
+                let t = f32::from(position) / 128.0;
+                for (a, b) in [
+                    (
+                        moo_sample(0.0, t, 0.17, &palette, scale, 1.0 / 256.0),
+                        moo_sample(1.0, t, 0.17, &palette, scale, 1.0 / 256.0),
+                    ),
+                    (
+                        moo_sample(t, 0.0, 0.17, &palette, scale, 1.0 / 256.0),
+                        moo_sample(t, 1.0, 0.17, &palette, scale, 1.0 / 256.0),
+                    ),
+                ] {
+                    assert!(
+                        a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1),
+                        "seam at density {scale}, position {t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moo_density_is_discrete_and_other_styles_do_not_change() {
+        let preview = |style, scale| {
+            trippy_preview_sprite_scaled(style, 0.0, 0.0, 1.0, 1, 64, &[], scale).unwrap()
+        };
+        assert_eq!(
+            preview(TrippyStyle::Moo, 1.0),
+            preview(TrippyStyle::Moo, 1.03)
+        );
+        assert_ne!(
+            preview(TrippyStyle::Moo, 1.0),
+            preview(TrippyStyle::Moo, 1.1)
+        );
+        assert_ne!(
+            preview(TrippyStyle::Moo, 0.5),
+            preview(TrippyStyle::Moo, 2.0)
+        );
+        for style in [TrippyStyle::Gradient, TrippyStyle::Lava, TrippyStyle::Camo] {
+            assert_eq!(preview(style, 1.0), preview(style, 4.0));
+        }
+        for invalid in [0.24, 8.01, f32::NAN, f32::INFINITY] {
+            assert!(trippy_preview_sprite_scaled(
+                TrippyStyle::Moo,
+                0.0,
+                0.0,
+                1.0,
+                1,
+                64,
+                &[],
+                invalid
+            )
+            .is_err());
         }
     }
 

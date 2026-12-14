@@ -146,7 +146,7 @@ fn serves_tools_docs_and_recoverable_errors() {
     );
     for tool in tools["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["type"], "object", "{}", tool["name"]);
-        assert!(!tool["description"].as_str().unwrap().is_empty());
+        assert_ne!(tool["description"].as_str().unwrap(), "");
         if tool["name"] == "sdk_status" {
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
         }

@@ -2862,6 +2862,7 @@ fn print_uv_segments(segs: &[vpkmerge_core::UvSegmentInfo], by: SegmentBy) {
         SegmentBy::Island => "UV island",
         SegmentBy::Part => "mesh part",
         SegmentBy::Material => "material",
+        SegmentBy::Bone => "bone",
     };
     eprintln!(
         "{} region(s) by {mode} (sorted by texture coverage):",

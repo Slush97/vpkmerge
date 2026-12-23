@@ -1340,10 +1340,15 @@ mod tests {
 "#;
         let original_laco = compile_panorama_layout_xml(original_xml)?;
         let format = morphic::kv3::Format([1; 16]);
-        let raw = build_resource(&[(
-            *b"LaCo",
-            morphic::kv3::encode(&original_laco, &format).as_slice(),
-        )]);
+        let mut data = crc32_ieee(original_xml).to_le_bytes().to_vec();
+        data.extend_from_slice(b"image table");
+        let raw = build_resource(&[
+            (*b"DATA", data.as_slice()),
+            (
+                *b"LaCo",
+                morphic::kv3::encode(&original_laco, &format).as_slice(),
+            ),
+        ]);
         std::fs::write(&raw_path, raw)?;
 
         let edited_xml = br#"<root>
@@ -1369,6 +1374,9 @@ mod tests {
         let packed = crate::read_vpk_entry(&out_vpk, "panorama/layout/example.vxml_c")?;
         let printed = decompile_panorama_layout_xml(&packed)?;
         assert!(printed.contains("panorama/styles/edited.vcss_c"));
+        let data = resource_data_block(&packed)?;
+        assert_eq!(data[..4], crc32_ieee(edited_xml).to_le_bytes());
+        assert_eq!(&data[4..], b"image table");
         Ok(())
     }
 

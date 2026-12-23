@@ -1,4 +1,4 @@
-use super::{replace_resource_block, resource_block};
+use super::{crc32_ieee, replace_resource_block, resource_block};
 use anyhow::{bail, Context, Result};
 use morphic::kv3::Value;
 use quick_xml::events::{BytesStart, Event};
@@ -15,31 +15,37 @@ pub(super) fn rebuild_panorama_layout_xml_resource(raw: &[u8], xml: &[u8]) -> Re
     let old_laco = resource_block(raw, *b"LaCo")?;
     let format = morphic::kv3::Format::from_payload(old_laco).context("reading LaCo KV3 format")?;
 
-    // Faithfulness gate. Our XML<->LaCo codec is canonicalizing, not byte-exact:
-    // it models the node types real Deadlock layouts use but does NOT yet
-    // reproduce every compiled detail (it normalizes single-child `child`
-    // containers to `vecChildren`, flattens reference-typed attribute values to
-    // plain values, and omits the `sourceLineColumn` source map). Rather than
-    // silently ship a layout whose structure we altered, we only rebuild a file
-    // we can prove we reproduce: decompile the ORIGINAL, recompile it, and
-    // require structural equality (ignoring the debug-only `sourceLineColumn`).
-    // If that fails, bail so the caller's --allow-stale-raw path keeps the
-    // original compiled bytes untouched. Verified against shipped HUD layouts:
-    // simple ones pass; ones using reference attributes / single-child
-    // containers correctly fall back instead of being silently rewritten.
+    // Faithfulness gate. The XML cannot carry the debug-only `sourceLineColumn`
+    // source map, and a future compiler could use constructs the codec does not
+    // model. Rather than silently ship a layout whose structure we altered, only
+    // rebuild a file we can prove we reproduce: decompile the ORIGINAL, recompile
+    // it, and require structural equality (ignoring `sourceLineColumn`). If that
+    // fails, bail so the caller's --allow-stale-raw path keeps the original bytes.
     let original = morphic::kv3::decode(old_laco).context("decoding original LaCo KV3")?;
     if !layout_codec_reproduces(&original)? {
         bail!(
             "vpkmerge cannot losslessly rebuild this Panorama layout: its compiled form uses \
-             constructs the XML codec does not yet round-trip (reference-typed attributes or \
-             single-child containers). Re-pack with --allow-stale-raw to keep the original \
-             compiled layout."
+             constructs the XML codec does not round-trip. Re-pack with --allow-stale-raw to \
+             keep the original compiled layout."
         );
     }
 
     let layout = compile_panorama_layout_xml(xml)?;
     let new_laco = morphic::kv3::encode(&layout, &format);
-    replace_resource_block(raw, *b"LaCo", &new_laco)
+    let rebuilt = replace_resource_block(raw, *b"LaCo", &new_laco)?;
+    update_source_crc(&rebuilt, xml)
+}
+
+/// Point the DATA block at the edited source. It starts with the CRC-32 of the
+/// XML, followed by a table of the images the layout references. The table is
+/// kept as it is: styles and scripts are not listed there, and a new image would
+/// need its dimensions.
+fn update_source_crc(resource: &[u8], xml: &[u8]) -> Result<Vec<u8>> {
+    let mut data = resource_block(resource, *b"DATA")?.to_vec();
+    data.get_mut(..4)
+        .context("layout DATA block is too small for a source CRC")?
+        .copy_from_slice(&crc32_ieee(xml).to_le_bytes());
+    replace_resource_block(resource, *b"DATA", &data)
 }
 
 /// Whether decompiling `original` and recompiling the result reproduces the same
@@ -215,9 +221,11 @@ fn build_layout_node<R: BufRead>(
             if !children.is_empty() {
                 bail!("<include> cannot have children");
             }
+            let reference = layout_reference_node(&src)
+                .with_context(|| format!("unsupported Panorama reference {src:?}"))?;
             Ok(Value::Object(vec![
                 ("eType".to_owned(), Value::String("INCLUDE".to_owned())),
-                ("child".to_owned(), layout_reference_value_node(&src)?),
+                ("child".to_owned(), reference),
             ]))
         }
         "script" => bail!("internal parser error: script should be handled separately"),
@@ -245,7 +253,10 @@ fn layout_container(
         .map(|(key, value)| layout_attribute_node(&key, &value))
         .collect::<Vec<_>>();
     sub_nodes.extend(children);
-    if !sub_nodes.is_empty() {
+    // Like the Panorama compiler: a lone sub-node is `child`, several are `vecChildren`.
+    if sub_nodes.len() == 1 {
+        pairs.push(("child".to_owned(), sub_nodes.remove(0)));
+    } else if !sub_nodes.is_empty() {
         pairs.push(("vecChildren".to_owned(), Value::Array(sub_nodes)));
     }
     Value::Object(pairs)
@@ -258,30 +269,35 @@ fn layout_attribute_node(name: &str, value: &str) -> Value {
             Value::String("PANEL_ATTRIBUTE".to_owned()),
         ),
         ("name".to_owned(), Value::String(name.to_owned())),
-        (
-            "child".to_owned(),
-            Value::Object(vec![
-                (
-                    "eType".to_owned(),
-                    Value::String("PANEL_ATTRIBUTE_VALUE".to_owned()),
-                ),
-                ("name".to_owned(), Value::String(value.to_owned())),
-            ]),
-        ),
+        ("child".to_owned(), layout_attribute_value_node(value)),
     ])
 }
 
-fn layout_reference_value_node(src: &str) -> Result<Value> {
-    let (node_type, name) = if let Some(path) = src.strip_prefix("s2r://") {
+/// An attribute value is a reference if it has a reference scheme, and plain text
+/// otherwise. The compiler leaves `name` out of an empty plain value.
+fn layout_attribute_value_node(value: &str) -> Value {
+    layout_reference_node(value).unwrap_or_else(|| {
+        let mut pairs = vec![(
+            "eType".to_owned(),
+            Value::String("PANEL_ATTRIBUTE_VALUE".to_owned()),
+        )];
+        if !value.is_empty() {
+            pairs.push(("name".to_owned(), Value::String(value.to_owned())));
+        }
+        Value::Object(pairs)
+    })
+}
+
+/// The typed node for an `s2r://` or `file://` reference, `None` for other text.
+fn layout_reference_node(src: &str) -> Option<Value> {
+    let (node_type, path) = if let Some(path) = src.strip_prefix("s2r://") {
         ("REFERENCE_COMPILED", path)
-    } else if let Some(path) = src.strip_prefix("file://") {
-        ("REFERENCE_PASSTHROUGH", path)
     } else {
-        bail!("unsupported Panorama reference {src:?}");
+        ("REFERENCE_PASSTHROUGH", src.strip_prefix("file://")?)
     };
-    Ok(Value::Object(vec![
+    Some(Value::Object(vec![
         ("eType".to_owned(), Value::String(node_type.to_owned())),
-        ("name".to_owned(), Value::String(name.to_owned())),
+        ("name".to_owned(), Value::String(path.to_owned())),
     ]))
 }
 
@@ -507,28 +523,87 @@ mod tests {
         assert!(layout_codec_reproduces(&layout).expect("gate"));
     }
 
-    /// The gate rejects a layout whose compiled form uses a construct the codec
-    /// canonicalizes away. Here a single-child container stored as `child` (what
-    /// shipped HUD layouts do) recompiles to `vecChildren`, so the gate must fail
-    /// and the rebuild fall back to raw rather than silently restructure it.
-    #[test]
-    fn faithfulness_gate_rejects_single_child_container() {
-        let original = Value::Object(vec![(
+    fn node(node_type: &str, rest: &[(&str, Value)]) -> Value {
+        let mut pairs = vec![("eType".to_owned(), Value::String(node_type.to_owned()))];
+        pairs.extend(rest.iter().map(|(key, v)| ((*key).to_owned(), v.clone())));
+        Value::Object(pairs)
+    }
+
+    fn text(value: &str) -> Value {
+        Value::String(value.to_owned())
+    }
+
+    fn layout(root: Value) -> Value {
+        Value::Object(vec![(
             "m_AST".to_owned(),
-            Value::Object(vec![(
-                "m_pRoot".to_owned(),
-                Value::Object(vec![
-                    ("eType".to_owned(), Value::String("ROOT".to_owned())),
-                    (
-                        "child".to_owned(),
-                        Value::Object(vec![(
-                            "eType".to_owned(),
-                            Value::String("STYLES".to_owned()),
-                        )]),
-                    ),
+            Value::Object(vec![("m_pRoot".to_owned(), root)]),
+        )])
+    }
+
+    /// A lone sub-node compiles to `child`, whether it is an attribute or a panel,
+    /// and several compile to `vecChildren`.
+    #[test]
+    fn sub_nodes_use_the_compiler_containers() {
+        let compiled = compile_panorama_layout_xml(
+            br#"<root><Panel id="a" /><Panel><Label /></Panel></root>"#,
+        )
+        .expect("compile");
+        let id = node(
+            "PANEL_ATTRIBUTE",
+            &[
+                ("name", text("id")),
+                (
+                    "child",
+                    node("PANEL_ATTRIBUTE_VALUE", &[("name", text("a"))]),
+                ),
+            ],
+        );
+        let label = node("PANEL", &[("name", text("Label"))]);
+        let expected = layout(node(
+            "ROOT",
+            &[(
+                "vecChildren",
+                Value::Array(vec![
+                    node("PANEL", &[("name", text("Panel")), ("child", id)]),
+                    node("PANEL", &[("name", text("Panel")), ("child", label)]),
                 ]),
-            )]),
-        )]);
+            )],
+        ));
+        assert_eq!(compiled, expected);
+        assert!(layout_codec_reproduces(&expected).expect("gate"));
+    }
+
+    #[test]
+    fn attribute_values_are_typed_by_scheme() {
+        assert_eq!(
+            layout_attribute_value_node("s2r://panorama/images/a.vtex"),
+            node(
+                "REFERENCE_COMPILED",
+                &[("name", text("panorama/images/a.vtex"))]
+            )
+        );
+        assert_eq!(
+            layout_attribute_value_node("file://{images}/a.png"),
+            node("REFERENCE_PASSTHROUGH", &[("name", text("{images}/a.png"))])
+        );
+        assert_eq!(
+            layout_attribute_value_node("see s2r://a"),
+            node("PANEL_ATTRIBUTE_VALUE", &[("name", text("see s2r://a"))])
+        );
+        assert_eq!(
+            layout_attribute_value_node(""),
+            node("PANEL_ATTRIBUTE_VALUE", &[])
+        );
+    }
+
+    /// The gate still rejects a form the compiler does not produce: a one-element
+    /// `vecChildren` recompiles to `child`, so the build must fall back to raw.
+    #[test]
+    fn faithfulness_gate_rejects_unknown_container_form() {
+        let original = layout(node(
+            "ROOT",
+            &[("vecChildren", Value::Array(vec![node("STYLES", &[])]))],
+        ));
         assert!(!layout_codec_reproduces(&original).expect("gate"));
     }
 

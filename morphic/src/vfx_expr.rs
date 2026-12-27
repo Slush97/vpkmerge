@@ -306,9 +306,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, ExprError> {
                 } else {
                     let start = i + 1;
                     let mut j = start;
-                    while j < b.len()
-                        && matches!(b[j].to_ascii_lowercase(), b'x' | b'y' | b'z' | b'w')
-                    {
+                    while j < b.len() && matches!(b[j].to_ascii_lowercase(), b'w'..=b'z') {
                         j += 1;
                     }
                     if j == start || j - start > 4 {
